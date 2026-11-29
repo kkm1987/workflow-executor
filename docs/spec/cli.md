@@ -6,7 +6,7 @@
 |---|---|
 | `start <対象> <要求ファイル> [--model <工程> <モデル> [推論レベル]]... [--fallback <工程> <モデル> [推論レベル]]...` | 自由記述の要求で開始 |
 | `start-change <対象> [change名] [--store <id>] [--model ...]... [--fallback ...]...` | OpenSpec changeで開始。change名を省略すると候補から選定 |
-| `run <ID>` | 回答待ち・利用枠不足・失敗・完了まで進める |
+| `run <ID> [--wait-limits] [--continue-changes]` | 回答待ち・利用枠不足・失敗・完了まで進める。指定に応じて利用枠の回復を待ち、完了したchangeをアーカイブして次へ進む |
 | `step <ID>` | 次の1工程だけ実行（調査用） |
 | `status [ID \| --all]` | 状態を確認。一覧は終了を除外、`--all`で全件 |
 | `status <ID> --detail` | 履歴・回答・外部証拠・昇格履歴を含む詳細 |
@@ -21,12 +21,16 @@
 | `close <ID> [理由ファイル]` | 実行中以外の案件を終了 |
 | `clean [--cache]` | 実行中でない案件の`data/<ID>/tmp/`を削除する。`--cache`は実行中の案件がなければ`data/cache/`も削除し、あれば理由を表示する |
 
+## runの出力
+
+途中経過は `{ id, status, stage, completed, total }` のJSONを1行ずつ出力する。最後のJSONは `{ id, status, stage, nextAction, reference, details }` に、停止理由に応じた質問、承認項目、権限要求、エラー、連続失敗、利用枠、最終検証の記録を全文で加える。`details`は状態ファイルのパスで、`reference`はスキル内の参照先（承認、権限、失敗と上限質問、利用枠のいずれか。通常の質問や完了では空文字）。続行で案件を作った場合は`createdCases`にIDの配列を含める。
+
 ## 例
 
 ```powershell
 node src/cli.js start C:\path\to\target agent-docs\request.md
 node src/cli.js start-change C:\path\to\target sample-change --model review gpt-6.2-sol high --fallback review claude-opus-5-5 medium
-node src/cli.js run <ID>
+node src/cli.js run <ID> --wait-limits --continue-changes
 node src/cli.js status <ID>
 node src/cli.js answer <ID> agent-docs\answer.md
 node src/cli.js model <ID> execute gpt-6-luna high

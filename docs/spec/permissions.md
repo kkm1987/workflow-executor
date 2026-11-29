@@ -10,6 +10,10 @@
 
 ネットワークと作業ディレクトリ外のパスは、エージェントが`outcome=permission`で`permission.network`・`permission.paths`を要求し、`grant <ID> [--network] [--path <絶対パス>]...`で許可する。許可は案件内に保存する。
 
+`run`は、実行器側の`agent-docs/delegation/repos/<リポジトリ名>-<ハッシュ8桁>.json`の`autoGrantPaths`（絶対ディレクトリの配列）だけに基づき、パスの要求を自動許可する。Gitの共通ディレクトリを実パスにし、Windowsでは小文字化する。SHA-256の先頭8桁をファイル名に使い、`repository`がこの共通ディレクトリに一致するJSONを読む。共通ディレクトリの名前が`.git`なら親の名前をリポジトリ名とし、それ以外は共通ディレクトリ名を使う。
+
+ネットワーク・コマンドを含まず、正規化後の全パスが指定範囲内で予約とアクセス権の検証を通った場合は、同じ工程を続ける。パス・範囲・JSONの参照先を`auto_grant`イベントに、`auto:<範囲>`を`grants.sources`に残す。設定を読めない場合、範囲外や競合を含む場合、または検証が失敗した場合は回答を待つ。「所有者」が渡す判断の意味は[workflow.md](workflow.md#質問と回答)に従う。
+
 ## executeの昇格の判断者
 
 `workflow.config.json`のトップレベル`executeApprovalReviewer`で選ぶ。変更は実行器の停止中に行う。

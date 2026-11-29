@@ -26,6 +26,54 @@ function fixture(t) {
   return { dir, target, base };
 }
 
+for (const mode of ['回復', '時刻不明', '実行途中', '中断', '通算24時間超']) {
+  test('利用枠の回復待ち: ' + mode, async t => {
+    const { target, base } = fixture(t);
+    const state = create(target, '回復待ちの確認', base);
+    const initial = Date.parse('2026-11-29T12:00:00Z');
+    let current = initial;
+    let waits = 0;
+    let executions = 0;
+    const blocked = {
+      primary: { usedPercent: 100, resetsAt: initial / 1000 + 30 },
+      secondary: { usedPercent: 100, resetsAt: mode === '時刻不明' ? null : initial / 1000 + (mode === '通算24時間超' ? 12 * 3600 : 90) },
+    };
+    const limit = async () => ({ limits: mode === '実行途中' || (waits && mode !== '通算24時間超') ? enough
+      : waits ? { primary: { usedPercent: 100, resetsAt: blocked.secondary.resetsAt + 12 * 3600 } } : blocked });
+    const runner = async () => {
+      executions++;
+      if (mode === '実行途中') throw new Error('rate_limit_reached');
+      return { ...ok, outcome: 'question', question: '確認' };
+    };
+    const perform = () => run(state, runner, base, undefined, passed, limit, undefined, {
+      waitLimits: true, now: () => current, wait: async delay => {
+        waits++;
+        const saved = load(state.id, base);
+        assert.equal(saved.status, 'limited');
+        assert.equal(delay, mode === '通算24時間超' ? 12 * 3600_000 + 60_000 : 150_000);
+        assert.equal(saved.limitWait.until, new Date(initial + delay).toISOString());
+        assert.match(summary(saved, base).nextAction, /回復待ち/);
+        if (mode === '中断') throw new Error('待機を中断');
+        current += delay;
+      },
+    });
+    if (mode === '中断') {
+      await assert.rejects(perform(), /待機を中断/);
+      const saved = load(state.id, base);
+      assert.equal(saved.status, 'limited');
+      retry(saved, base);
+      assert.equal(load(state.id, base).status, 'ready');
+      assert.equal(saved.limitWait, undefined);
+    } else {
+      await perform();
+      assert.equal(state.status, mode === '回復' ? 'waiting' : 'limited');
+      assert.equal(state.limitWait, undefined);
+    }
+    assert.equal(executions, ['回復', '実行途中'].includes(mode) ? 1 : 0);
+    assert.equal(waits, ['回復', '中断', '通算24時間超'].includes(mode) ? 1 : 0);
+  });
+}
+
 test('設定の既定値・上書き・明示無効化を検証し、不正値と同一CLIを拒否する', t => {
   const { dir } = fixture(t);
   const config = readConfig();

@@ -181,6 +181,7 @@ export function normalizeApproval(state) {
 export function advance(state, result, { reviews = {}, log = () => {}, base = dataRoot } = {}) {
   validateResult(result, state.stage, state);
   delete state.answerStage;
+  delete state.questionKind;
   state.lastResult = result.summary;
   if (result.outcome !== 'partial') {
     delete state.idlePartials;
@@ -210,6 +211,7 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
     state.idlePartials = evidence?.changedFiles?.length || evidence?.openspec?.changedFiles?.length ? 0 : (state.idlePartials ?? 0) + 1;
     if (state.status === 'ready' && state.idlePartials >= 2) {
       state.status = 'waiting';
+      state.questionKind = 'partial-limit';
       state.question = `変更のない途中終了が2回続きました。最新の報告: ${result.summary}\n指示を加えて続行: 回答を含む新しいコンテキストで同じタスクの実装を再開します。\n計画見直し: 回答で差し戻しを指示し、計画を見直します。\nclose: 案件を終了し、途中の変更は残します。どの対応にしますか？`;
     }
     return;
@@ -219,6 +221,7 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
     state.replans = (state.replans ?? 0) + 1;
     if (state.replans >= 2) {
       state.status = 'waiting';
+      state.questionKind = 'replan-limit';
       state.answerStage = state.kind === 'change' ? 'prereview' : 'plan';
       state.question = `所有者の回答を挟まずに再計画が2回続きました。最新の報告: ${result.summary}\n指示を加えて計画を見直す: 指示を回答し、未完了タスクの計画を見直します。\n検証の省略や変更を回答する: 回答に沿って検証タスクと受け入れ条件を見直します。\nclose: 案件を終了し、途中の変更は残します。どの対応にしますか？`;
       return;
@@ -235,6 +238,7 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
       state.stage = 'execute';
       if (task.revisions > 3) {
         state.status = 'waiting';
+        state.questionKind = 'rework-limit';
         state.question = `同じタスクの実装が4回差し戻されました。最新の指摘: ${result.summary}\n指示を加えて続行: 回答を含む新しいコンテキストで同じタスクの実装を再開します。\n計画見直し: 回答で差し戻しを指示し、計画を見直します。\nclose: 案件を終了し、途中の変更は残します。どの対応にしますか？`;
       }
       return;
@@ -340,7 +344,7 @@ export function clean(cache = false, base = dataRoot) {
   });
 }
 
-export function summary(state, base = dataRoot, detail = false) {
+export function summary(state, base = dataRoot, detail = false, fullScripts = false) {
   const nextAction = {
     ready: 'エージェントが次の工程へ進めます',
     running: '実行中です。いま回答や判断は必要ありません',
@@ -400,7 +404,8 @@ export function summary(state, base = dataRoot, detail = false) {
       // 所有者が文字列だけで判断しないよう、実行されるスクリプトの内容を示す。
       const scripts = (state.permission.commands ?? []).flatMap(command => {
         const script = resolveScript(command, state.target, state.target);
-        return script ? [{ command, path: script.path, sha256: script.hash, head: script.text.slice(0, 400) }] : [];
+        return script ? [{ command, path: script.path, sha256: script.hash,
+          ...(fullScripts ? { text: script.text } : { head: script.text.slice(0, 400) }) }] : [];
       });
       result.permission = { ...state.permission, ...(scripts.length ? { scripts } : {}) };
     }
@@ -414,6 +419,9 @@ export function summary(state, base = dataRoot, detail = false) {
       const action = `同じ対象で${state.failureStreak.count}回連続して失敗しました。原因と対応方針を人が判断する必要があります`;
       result.nextAction = state.status === 'limited' ? `${result.nextAction}。${action}` : action;
     }
+  }
+  if (state.status === 'limited' && state.limitWait) {
+    result.nextAction = '利用枠の回復待ちです。再判定予定: ' + state.limitWait.until;
   }
   if (['completed', 'blocked'].includes(state.status)) result.result = state.lastResult;
   if (state.status === 'completed') {
@@ -435,6 +443,35 @@ export function brief(view) {
   if (view.inquiry) result.inquiry = truncate(view.inquiry);
   result.externalEvidence = view.externalEvidence.map(({ name, valid, expiresAt }) => ({ name, valid, expiresAt }));
   return result;
+}
+
+export function runProgress({ id, status, stage, tasks }) {
+  return { id, status, stage, completed: tasks.filter(task => task.status === 'completed').length, total: tasks.length };
+}
+
+export function runStop(state, base = dataRoot) {
+  const view = summary(state, base, false, true);
+  const { id, status, stage, nextAction } = view;
+  let reference = '';
+  if (status === 'waiting') {
+    if (view.approval) reference = 'references/approvals.md';
+    else if (view.permission) reference = 'references/permissions.md';
+    else if (state.questionKind || [
+      [state.idlePartials >= 2, '変更のない途中終了が2回'],
+      [state.replans >= 2, '所有者の回答を挟まずに再計画が2回'],
+      [state.tasks[targetTask(state)?.index]?.revisions > 3, '同じタスクの実装が4回'],
+    ].some(([atLimit, prefix]) => atLimit && view.question?.startsWith(prefix))) {
+      reference = 'references/failures.md';
+    }
+  } else if (status === 'failed' || status === 'blocked') reference = 'references/failures.md';
+  else if (status === 'limited') reference = 'references/limits.md';
+  const keys = ['question', 'inquiry', 'approval', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'verification'];
+  const materials = Object.fromEntries(keys.filter(key => Object.hasOwn(view, key)).map(key => [key, view[key]]));
+  if (status === 'limited' && state.selection) materials.selection = state.selection;
+  if (status === 'completed' || state.closed?.reason === 'archived') {
+    materials.verificationReport = view.latestReport?.report.verification ?? null;
+  }
+  return { id, status, stage, nextAction, reference, details: join(directory(id, base), 'state.json'), ...materials };
 }
 
 export function attemptHistory(state, base = dataRoot) {
@@ -576,6 +613,7 @@ export function answer(state, text, base = dataRoot, inquiry = false) {
       delete state.answerStage;
     }
     state.question = '';
+    delete state.questionKind;
     delete state.permission;
     delete state.replans;
     delete state.tasks[targetTask(state)?.index]?.revisions;
@@ -681,7 +719,7 @@ export function registerEvidence(state, path, base = dataRoot) {
 
 const secretDirs = ['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.docker'];
 
-function validateGrantPaths(paths) {
+export function validateGrantPaths(paths) {
   if (!paths.length) return [];
   const home = realpathSync(homedir());
   return paths.map(path => {
@@ -694,7 +732,7 @@ function validateGrantPaths(paths) {
 }
 
 // 権限要求の許可。保存した許可は以後の全工程の実行で有効になり、回答として同じセッションへ伝える。
-export async function grant(state, { network = false, paths = [], commands = [] }, base = dataRoot, check = checkGrantAccess) {
+export async function grant(state, { network = false, paths = [], commands = [], delegated }, base = dataRoot, check = checkGrantAccess) {
   if (state.status !== 'waiting' || !state.permission) throw new Error('権限要求の回答待ちではありません');
   if (!Array.isArray(commands) || commands.some(command => typeof command !== 'string' || !command.trim() ||
       !(state.permission.commands ?? []).some(request => normalizeCommand(request) === normalizeCommand(command)))) {
@@ -702,12 +740,21 @@ export async function grant(state, { network = false, paths = [], commands = [] 
   }
   if (!network && !paths.length && !commands.length) throw new Error('許可するネットワーク・パス・コマンドを指定してください');
   const autoReview = commands.length > 0 && readConfig().executeApprovalReviewer === 'auto-review';
-  const resolved = validateGrantPaths(paths);
-  if (resolved.length) {
-    try { await check(state, resolved); } catch (error) {
-      event(state, 'grant-rejected', { paths: resolved, reason: error.message }, base);
-      throw error;
+  let resolved;
+  let scopes;
+  try {
+    resolved = validateGrantPaths(paths);
+    if (delegated) {
+      scopes = delegated.reserve(resolved);
+      if (!scopes) return false;
     }
+    if (resolved.length) await check(state, resolved);
+  } catch (error) {
+    if (resolved?.length) {
+      event(state, 'grant-rejected', { paths: resolved, reason: error.message }, base);
+    }
+    if (delegated) return false;
+    throw error;
   }
   state.grants ??= { network: false, paths: [] };
   state.grants.network ||= network;
@@ -727,8 +774,12 @@ export async function grant(state, { network = false, paths = [], commands = [] 
   if (commands.length) text += autoReview
     ? '\n上記のコマンドは所有者が明示的に許可しました。同じ文字列で再実行し、昇格はCodexの自動レビューの判断に従ってください。'
     : '\n許可したコマンドを変更せず、同じ文字列で再実行してください。昇格はexecuteの要求1回ごとに判断します。';
-  event(state, 'granted', { network, paths: resolved, commands }, base);
+  if (delegated) {
+    state.grants.sources = [...new Set([...(state.grants.sources ?? []), ...scopes.map(scope => 'auto:' + scope)])];
+    event(state, 'auto_grant', { paths: resolved, scopes, policy: delegated.path }, base);
+  } else event(state, 'granted', { network, paths: resolved, commands }, base);
   answer(state, text, base);
+  return true;
 }
 
 export const validChangeName = name => typeof name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
@@ -763,6 +814,7 @@ export function retry(state, base = dataRoot) {
   if (!['failed', 'running', 'limited'].includes(state.status)) throw new Error('失敗・中断・利用枠不足状態だけ再開できます');
   state.status = 'ready';
   delete state.error;
+  delete state.limitWait;
   delete state.session;
   event(state, 'retry_requested', state.stage, base);
   save(state, base);

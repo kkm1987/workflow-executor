@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { root, create, summary, prompt } from '../src/workflow.js';
+import { root, create, load, save, summary, prompt } from '../src/workflow.js';
 import { startChange, archive, validatePrereview, runOpenSpec } from '../src/changes.js';
 import { preflight } from '../src/preflight.js';
-import { step, run, runAgent, codexArgs, claudeArgs } from '../src/executor.js';
+import { step, run, runCases, runAgent, codexArgs, claudeArgs } from '../src/executor.js';
+import { reserve } from '../src/locking.js';
 import { snapshot } from '../src/evidence.js';
 import { fakeCodex } from './fixtures/codex.js';
 
@@ -22,6 +23,64 @@ function fixture(t) {
   return { dir, target, store, state, base: join(dir, 'data') };
 }
 const result = { returnTo: 'none', outcome: 'ok', change: 'sample' };
+
+for (const mode of ['次へ進む', 'アーカイブ拒否', '候補なし', '自由記述']) {
+  test('changeの続行: ' + mode, async t => {
+    const { state, store, target, base } = fixture(t);
+    state.status = 'completed';
+    state.stage = 'acceptance';
+    if (mode === '自由記述') state.kind = 'request';
+    else {
+      state.models = { prereview: { cli: 'codex', model: 'gpt-6-luna', effort: 'high' } };
+      state.fallbacks = { review: null };
+    }
+    save(state, base);
+    const changeDir = join(store, 'openspec', 'changes', state.change);
+    mkdirSync(changeDir, { recursive: true });
+    writeFileSync(join(changeDir, 'tasks.md'), mode === 'アーカイブ拒否' ? '- [ ] 残件' : '- [x] 完了');
+    const calls = [];
+    const reservation = reserve(base, () => ({ id: state.id, paths: [target, store] }));
+    try {
+      const final = await runCases(state, {
+        base, reservation, continueChanges: true, waitLimits: true,
+        runCase: async (current, _runner, _base, _progress, _check, _limits, _validate, options) => {
+          assert.equal(options.waitLimits, true);
+          if (current.id === state.id) return;
+          assert.equal(current.stage, 'prereview');
+          assert.equal(current.change, null);
+          assert.deepEqual(current.openspec, state.openspec);
+          assert.deepEqual(current.models, state.models);
+          assert.deepEqual(current.fallbacks, state.fallbacks);
+          assert.throws(() => reserve(base, () => ({ id: current.id, paths: [base] })), /競合/);
+          current.status = 'waiting';
+          save(current, base);
+        },
+        executeOpenSpec: async (cwd, args) => {
+          calls.push([cwd, args]);
+          if (args[0] === 'archive') return '完了';
+          return JSON.stringify({ root: { path: store, source: 'store', store_id: 'test-store' }, changes:
+            mode === '次へ進む' ? [{ name: 'next', totalTasks: 1, completedTasks: 0 }] : [] });
+        },
+      });
+      if (mode === '次へ進む' || mode === '候補なし') {
+        assert.deepEqual(calls, [
+          [store, ['archive', 'sample', '-y', '--json', '--store', 'test-store']],
+          [target, ['list', '--json', '--store', 'test-store']],
+        ]);
+        assert.equal(load(state.id, base).status, 'closed');
+      } else assert.deepEqual(calls, []);
+      if (mode === '次へ進む') {
+        assert.deepEqual(final.createdCases, [final.state.id]);
+        assert.equal(final.state.status, 'waiting');
+      } else {
+        assert.deepEqual(final.createdCases, []);
+        assert.equal(final.state.status, mode === '候補なし' ? 'closed' : 'completed');
+        if (mode === '候補なし') assert.match(final.continuation.nextAction, /続行の終了/);
+        if (mode === 'アーカイブ拒否') assert.match(final.continuation.error, /tasks\.md/);
+      }
+    } finally { reservation(); }
+  });
+}
 
 test('store指定・宣言・ローカルのルートをCLIから保存し、解決失敗は開始を拒否する', async t => {
   const { target, store, base } = fixture(t);

@@ -69,12 +69,12 @@ export function canonicalDirectory(path) {
   if (!statSync(actual).isDirectory()) throw new Error(`予約対象はディレクトリが必要です: ${path}`);
   return process.platform === 'win32' ? actual.toLowerCase() : actual;
 }
+export function containsDirectory(parent, child) {
+  const suffix = relative(parent, child);
+  return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`);
+}
 export function overlaps(a, b) {
-  const inside = (parent, child) => {
-    const suffix = relative(parent, child);
-    return suffix === '' || (!isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`));
-  };
-  return inside(a, b) || inside(b, a);
+  return containsDirectory(a, b) || containsDirectory(b, a);
 }
 export function reserve(base, select) {
   return withSharedLock(base, () => {
@@ -84,16 +84,31 @@ export function reserve(base, select) {
     const directories = [...new Set(paths.map(canonicalDirectory))];
     const folder = join(base, 'reservations');
     mkdirSync(folder, { recursive: true });
-    for (const name of readdirSync(folder)) {
-      const path = join(folder, name);
-      const other = readOwner(path);
-      if (typeof other.id !== 'string' || !Array.isArray(other.paths) || !other.paths.length || other.paths.some(value => typeof value !== 'string')) throw new Error(`予約記録が不正です: ${path}`);
-      const targets = other.paths.map(canonicalDirectory);
-      if (other.id === id || directories.some(a => targets.some(b => overlaps(a, b)))) throw new Error(`別の操作と予約対象が競合しています: ${other.id} (PID ${other.pid})`);
-    }
     const value = { ...owner(), id, paths: directories };
     const path = join(folder, `${value.token}.json`);
+    const ensureAvailable = (next, own = null) => {
+      for (const name of readdirSync(folder)) {
+        const record = join(folder, name);
+        if (record === own) continue;
+        const other = readOwner(record);
+        if (typeof other.id !== 'string' || !Array.isArray(other.paths) || !other.paths.length || other.paths.some(value => typeof value !== 'string')) throw new Error(`予約記録が不正です: ${record}`);
+        const targets = other.paths.map(canonicalDirectory);
+        if (other.id === next.id || next.paths.some(a => targets.some(b => overlaps(a, b)))) throw new Error(`別の操作と予約対象が競合しています: ${other.id} (PID ${other.pid})`);
+      }
+    };
+    ensureAvailable(value);
     createOwner(path, value);
-    return () => withSharedLock(base, () => removeOwned(path, value.token));
+    const release = () => withSharedLock(base, () => removeOwned(path, value.token));
+    const update = selectNext => withSharedLock(base, () => {
+      if (readOwner(path).token !== value.token) throw new Error(`ロック所有者が変わりました: ${path}`);
+      const { id, paths } = selectNext(value);
+      const next = { ...value, id, paths: [...new Set(paths.map(canonicalDirectory))] };
+      ensureAvailable(next, path);
+      atomicWrite(path, JSON.stringify(next));
+      Object.assign(value, next);
+    });
+    release.extend = paths => update(value => ({ id: value.id, paths: [...value.paths, ...paths] }));
+    release.transfer = reservation => update(() => reservation);
+    return release;
   });
 }

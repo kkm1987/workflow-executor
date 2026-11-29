@@ -2,18 +2,21 @@ import { spawn } from 'node:child_process';
 import { openSync, closeSync, readFileSync, writeFileSync, writeSync, mkdirSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { root, dataRoot, directory, save, saveActivity, event, advance, validateResult, resolveInquiry, prompt, approvalIds, targetTask, attemptScope, sameScope, executePermissions, prereviewChecks, executeChecks, escalationCounts, temporaryDirectory } from './workflow.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { root, dataRoot, directory, save, saveActivity, event, advance, grant, validateGrantPaths, validateResult, resolveInquiry, prompt, approvalIds, targetTask, attemptScope, sameScope, executePermissions, prereviewChecks, executeChecks, escalationCounts, temporaryDirectory } from './workflow.js';
 import { snapshot, changedFiles } from './evidence.js';
 import { preflight } from './preflight.js';
 import { tokenMetrics, performanceReport } from './metrics.js';
 import { assignment, attemptAssignment, fallbackAssignment, validateAssignments, readConfig, codexApproval, AUTO_APPROVAL_REVIEWER } from './config.js';
 import { resolveCodex, spawnCommand, windowsSandboxArgs } from './commands.js';
-import { validatePrereview, openSpecRoot, separateOpenSpec, changeDirectories, writablePaths, taskGate, goBuildCache } from './changes.js';
+import { validatePrereview, openSpecRoot, separateOpenSpec, changeDirectories, writablePaths, taskGate, goBuildCache, archive, startChange } from './changes.js';
 import { rateLimits, insufficient, limitError, rateLimitsFailures } from './limits.js';
 import { evidenceSelection } from './external-evidence.js';
 import { activity, eventStream } from './activity.js';
 import { codexSession, escalationDecision, rejectApproval } from './codex-app-server.js';
 import { reviewCommand, codexReview, answerReviewPrompt, planItems } from './escalation.js';
+import { readPathDelegation } from './delegation.js';
+import { canonicalDirectory, containsDirectory } from './locking.js';
 
 export const schemaPath = state => join(root, 'src', state.stage === 'prereview' ? 'prereview.schema.json' : 'result.schema.json');
 
@@ -550,15 +553,71 @@ async function executeStep(state, runner, base, limits, validate, check, checked
   return state;
 }
 
-export async function run(state, runner = runCodex, base = dataRoot, onProgress = () => {}, check = preflight, limits = rateLimits, validate = validatePrereview) {
+export async function run(state, runner = runCodex, base = dataRoot, onProgress = () => {}, check = preflight, limits = rateLimits, validate = validatePrereview,
+  { extendReservation, grantCheck, delegationFolder, waitLimits = false, now = Date.now, wait = sleep, waitBudget = { used: 0 } } = {}) {
   if (state.status === 'closed') throw new Error('終了した案件は実行できません');
   if (state.status !== 'ready') return state;
+  const policy = extendReservation ? await readPathDelegation(state.target, delegationFolder) : null;
+  const delegated = policy && {
+    path: policy.path,
+    reserve(paths) {
+      const canonical = paths.map(canonicalDirectory);
+      const scopes = canonical.map(path => policy.scopes.find(scope => containsDirectory(scope, path)));
+      if (scopes.some(scope => !scope)) return null;
+      validateGrantPaths(scopes);
+      const existing = (state.grants?.paths ?? []).map(canonicalDirectory);
+      if (canonical.every(path => existing.some(granted => containsDirectory(granted, path)))) return null;
+      extendReservation(canonical);
+      return [...new Set(scopes)];
+    },
+  };
   delete state.attemptAssignment;
   if (!await prepare(state, base, check)) { onProgress(state); return state; }
   const checked = new Set(state.stage === 'execute' ? ['execute:codex'] : []);
   while (state.status === 'ready') {
     await executeStep(state, runner, base, limits, validate, check, checked);
+    const permission = state.status === 'waiting' && state.permission;
+    if (delegated && permission?.paths?.length && !permission.network && !permission.commands?.length) {
+      await grant(state, { paths: permission.paths, delegated }, base, grantCheck);
+    }
     onProgress(state);
+    if (waitLimits && state.status === 'limited' && state.selection?.selected === null) {
+      const resets = [state.selection.normal, state.selection.fallback].flatMap(candidate =>
+        Object.values(candidate?.rateLimits ?? {}).filter(Boolean).map(window => window.resetsAt));
+      if (!resets.length || resets.some(value => !Number.isFinite(value) || value <= 0)) break;
+      const current = now();
+      const delay = Math.max(1000, Math.max(...resets) * 1000 + 60_000 - current);
+      if (waitBudget.used + delay > 24 * 60 * 60 * 1000) break;
+      state.limitWait = { until: new Date(current + delay).toISOString() };
+      save(state, base);
+      waitBudget.used += delay;
+      await wait(delay);
+      delete state.limitWait;
+      delete state.error;
+      state.status = 'ready';
+    }
   }
   return state;
+}
+
+export async function runCases(state, { base = dataRoot, onProgress, reservation, continueChanges = false,
+  waitLimits = false, runCase = run, executeOpenSpec } = {}) {
+  const options = { waitLimits, waitBudget: { used: 0 }, extendReservation: reservation?.extend };
+  const createdCases = [];
+  while (true) {
+    await runCase(state, undefined, base, onProgress, undefined, undefined, undefined, options);
+    if (!continueChanges || state.kind !== 'change' || state.status !== 'completed') return { state, createdCases };
+    let next;
+    try {
+      await archive(state, base, executeOpenSpec);
+      next = await startChange(state.target, undefined, state.models, base, executeOpenSpec,
+        openSpecRoot(state).store, state.fallbacks, { transfer: reservation?.transfer, allowEmpty: true });
+    } catch (error) {
+      return { state, createdCases, continuation: { error: error.message, nextAction: state.status === 'completed'
+        ? 'アーカイブできませんでした。エラーを確認してください' : '次のchangeを開始できませんでした。エラーを確認してください' } };
+    }
+    if (!next) return { state, createdCases, continuation: { nextAction: '続行の終了。実行候補のchangeはありません' } };
+    state = next;
+    createdCases.push(state.id);
+  }
 }

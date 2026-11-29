@@ -6,7 +6,55 @@ import { join } from 'node:path';
 import { clearCodexLaunchEnvironment } from '../src/commands.js';
 import { checkCommand } from '../src/preflight.js';
 import { reserve } from '../src/locking.js';
-import { create, load, root, save } from '../src/workflow.js';
+import { create, load, root, runProgress, save } from '../src/workflow.js';
+
+test('runの途中出力はID・状態・工程・タスク数だけを返す', () => {
+  assert.deepEqual(runProgress({ id: 'case', status: 'ready', stage: 'execute', work: {},
+    tasks: [{ status: 'completed' }, { status: 'pending' }] }),
+  { id: 'case', status: 'ready', stage: 'execute', completed: 1, total: 2 });
+});
+
+test('CLIのrunは停止ごとの参照先と判断材料を全文で返す', t => {
+  const dir = mkdtempSync(join(root, 'agent-docs', 'run-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(join(root, 'src'), join(dir, 'src'), { recursive: true });
+  cpSync(join(root, 'package.json'), join(dir, 'package.json'));
+  cpSync(join(root, 'test/fixtures/workflow.config.json'), join(dir, 'workflow.config.json'));
+  const base = join(dir, 'data');
+  const long = '判断材料'.repeat(600);
+  for (const [status, extra, reference, expected] of [
+    ['waiting', { approval: { status: 'pending', items: [], pending: [{ id: 'A1', action: long }] } },
+      'approvals', { approval: { status: 'pending', items: [], pending: [{ id: 'A1', action: long }] } }],
+    ['waiting', { permission: { network: true, paths: [] }, question: long }, 'permissions', { question: long, permission: { network: true, paths: [] } }],
+    ...['partial-limit', 'replan-limit', 'rework-limit'].map(questionKind =>
+      ['waiting', { question: long, questionKind }, 'failures', { question: long }]),
+    ['waiting', { question: long }, '', { question: long }],
+    ['failed', { error: long }, 'failures', { error: long }],
+    ['limited', { error: long, rateLimits: { primary: { resetsAt: null } } }, 'limits', { error: long, rateLimits: { primary: { resetsAt: null } } }],
+    ['completed', { lastResult: long, attempts: 1 }, '', { result: long, verificationReport: long }],
+  ]) {
+    const state = create(dir, '停止時の確認', base);
+    Object.assign(state, extra, { status, work: { scope: '途中の作業' } });
+    save(state, base);
+    const caseDir = join(base, state.id);
+    if (status === 'completed') {
+      const attempt = join(caseDir, 'attempt-0001');
+      mkdirSync(attempt);
+      writeFileSync(join(attempt, 'result.json'), JSON.stringify({ report: { verification: long } }));
+    }
+    const result = spawnSync(process.execPath, [join(dir, 'src', 'cli.js'), 'run', state.id], { encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, ['failed', 'limited'].includes(status) ? 1 : 0, result.stderr);
+    const views = JSON.parse(result.stdout);
+    assert.equal(views.id, state.id);
+    assert.equal(views.status, status);
+    assert.equal(views.stage, state.stage);
+    assert.ok(views.nextAction);
+    assert.equal(views.reference, reference ? 'references/' + reference + '.md' : '');
+    assert.equal(views.details, join(caseDir, 'state.json'));
+    for (const [key, value] of Object.entries(expected)) assert.deepEqual(views[key], value);
+    for (const key of ['work', 'activity', 'latestReport', 'completed', 'total']) assert.ok(!Object.hasOwn(views, key));
+  }
+});
 
 test('WindowsだけでCodexアプリの起動環境2変数を除去する', () => {
   const original = { CODEX_WINDOWS_REGISTERED_CORE: '1', CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY: 'family', PATH: 'keep', OTHER: 'value' };

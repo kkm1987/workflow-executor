@@ -33,7 +33,8 @@ export function taskGate(state) {
   });
 }
 
-export async function startChange(target, change, models = {}, base = dataRoot, execute = runOpenSpec, store, fallbacks = {}) {
+export async function startChange(target, change, models = {}, base = dataRoot, execute = runOpenSpec, store, fallbacks = {},
+  { transfer, allowEmpty = false } = {}) {
   if (change !== undefined && !validChangeName(change)) throw new Error('change名が不正です');
   const normalized = {};
   for (const [stage, value] of Object.entries(models)) {
@@ -45,10 +46,15 @@ export async function startChange(target, change, models = {}, base = dataRoot, 
   if (!root?.path || !root.source) throw new Error('OpenSpecのルートを解決できません。openspec list --jsonで設定を確認してください');
   const candidates = changes.filter(item => item.status !== 'complete' &&
     (item.totalTasks === 0 || item.completedTasks < item.totalTasks) && validChangeName(item.name));
-  if (!candidates.length) throw new Error('未完了のchangeがありません');
+  if (!candidates.length) {
+    if (allowEmpty) return null;
+    throw new Error('未完了のchangeがありません');
+  }
   if (change && !candidates.some(item => item.name === change)) throw new Error('指定changeが未完了の候補にありません');
   const id = randomUUID();
-  const release = reserve(base, () => ({ id, paths: [target, root.path] }));
+  const reservation = { id, paths: [target, root.path] };
+  if (transfer) transfer(reservation);
+  const release = transfer ? undefined : reserve(base, () => reservation);
   try {
     const state = create(target, `OpenSpec change: ${change ?? '次のchangeを選定して実行'}`, base, id,
       { kind: 'change', models: normalized, fallbacks });
@@ -56,7 +62,7 @@ export async function startChange(target, change, models = {}, base = dataRoot, 
       openspec: { root: resolve(root.path), store: root.store_id ?? null, source: root.source } });
     save(state, base);
     return state;
-  } finally { release(); }
+  } finally { release?.(); }
 }
 
 export async function archive(state, base = dataRoot, execute = runOpenSpec) {

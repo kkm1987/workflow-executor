@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { reserve } from './locking.js';
 import { resolve } from 'node:path';
-import { create, load, close, clean, answer, approve, approvalSelection, grant, dataRoot, list, summary, brief, setModel, setFallback, retry, registerEvidence, dashboard } from './workflow.js';
-import { step, run } from './executor.js';
+import { create, load, close, clean, answer, approve, approvalSelection, grant, dataRoot, list, summary, brief, runProgress, runStop, setModel, setFallback, retry, registerEvidence, dashboard } from './workflow.js';
+import { step, runCases } from './executor.js';
 import { startChange, archive } from './changes.js';
 
 const [command, ...args] = process.argv.slice(2);
@@ -18,7 +18,7 @@ const help = `Workflow Executor (Node.js 22+ / Codex CLI)
   close <ID> [理由ファイル]       実行中以外の案件を終了
   clean [--cache]                停止中の案件の一時ファイルを削除
   step <ID>                     次の1工程を実行
-  run <ID>                      回答待ち・失敗・完了まで工程を進める
+  run <ID> [--wait-limits] [--continue-changes]  回答待ち・失敗・完了まで工程を進める
   answer <ID> <回答ファイル> [--inquiry]  回答を保存（--inquiryは確認の質問）
   approve <ID> [--items <ID,...> [--defer-rest]] [条件ファイル]    承認待ちの項目を承認し、指定時は残りを保留
   grant <ID> [--network] [--path <ディレクトリ>]... [--command <コマンド>]...  権限要求を許可して再開
@@ -39,8 +39,11 @@ try {
     if (result.failures.length) process.exitCode = 1;
   } else {
     if (!['start', 'start-change', 'model', 'fallback', 'archive', 'close', 'step', 'run', 'answer', 'approve', 'grant', 'retry', 'status', 'evidence'].includes(command)) throw new Error(help);
-    const counts = { step: 1, run: 1, retry: 1, archive: 1, evidence: 2 };
+    const counts = { step: 1, retry: 1, archive: 1, evidence: 2 };
+    const runFlags = command === 'run' ? args.slice(1) : [];
     if ((counts[command] && args.length !== counts[command]) ||
+      (command === 'run' && (!args[0] || args[0].startsWith('--') || new Set(runFlags).size !== runFlags.length ||
+        runFlags.some(flag => !['--wait-limits', '--continue-changes'].includes(flag)))) ||
       (command === 'answer' && !(args.length === 2 || (args.length === 3 && args[2] === '--inquiry'))) ||
       (command === 'status' && !(args.length <= 1 || (args.length === 2 && args[0] !== '--all' && !args[0].startsWith('--') && args[1] === '--detail'))) ||
       (command === 'model' && ![3, 4].includes(args.length)) ||
@@ -63,7 +66,7 @@ try {
       try { dashboard(); }
       catch (error) { console.error(`ダッシュボードを更新できませんでした: ${error.message}`); }
     }
-    let state;
+    let state, runResult;
     if (['start', 'start-change'].includes(command)) {
       const target = args.shift();
       if (!target) throw new Error(help);
@@ -114,9 +117,15 @@ try {
       });
       state = load(args[0]);
       if (command === 'step') await step(state);
-      else if (command === 'run') await run(state, undefined, undefined, current => {
-        console.log(JSON.stringify(brief(summary(current))));
-      });
+      else if (command === 'run') {
+        runResult = await runCases(state, {
+          reservation: release,
+          waitLimits: runFlags.includes('--wait-limits'),
+          continueChanges: runFlags.includes('--continue-changes'),
+          onProgress: current => console.log(JSON.stringify(runProgress(current))),
+        });
+        state = runResult.state;
+      }
       else if (command === 'answer') answer(state, readFileSync(resolve(args[1]), 'utf8'), dataRoot, args[2] === '--inquiry');
       else if (command === 'approve') {
         const warnings = await approve(state, conditionFile ? readFileSync(resolve(conditionFile), 'utf8') : '',
@@ -140,10 +149,12 @@ try {
       else if (command === 'fallback') setFallback(state, args[1], args[2] === '--disable' ? null : args[2], args[3]);
       else if (command === 'archive') console.log(await archive(state));
     }
-    if (state) console.log(JSON.stringify(command === 'status' && args[1] === '--detail'
+    if (state) console.log(JSON.stringify(runResult
+      ? { ...runStop(state), ...runResult.continuation, ...(runResult.createdCases.length ? { createdCases: runResult.createdCases } : {}) }
+      : command === 'status' && args[1] === '--detail'
       ? summary(state, undefined, true)
       : brief(summary(state)), null, 2));
-    if (state && ['failed', 'blocked', 'limited'].includes(state.status)) process.exitCode = 1;
+    if (runResult?.continuation?.error || (state && ['failed', 'blocked', 'limited'].includes(state.status))) process.exitCode = 1;
   }
 } catch (error) {
   console.error(error.message);
