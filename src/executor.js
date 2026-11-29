@@ -10,7 +10,7 @@ import { tokenMetrics, performanceReport } from './metrics.js';
 import { assignment, attemptAssignment, fallbackAssignment, validateAssignments, readConfig, codexApproval, AUTO_APPROVAL_REVIEWER } from './config.js';
 import { resolveCodex, spawnCommand, windowsSandboxArgs } from './commands.js';
 import { validatePrereview, openSpecRoot, separateOpenSpec, changeDirectories, writablePaths, taskGate, goBuildCache, archive, startChange } from './changes.js';
-import { rateLimits, insufficient, limitError, rateLimitsFailures } from './limits.js';
+import { rateLimits, insufficient, limitError, rateLimitsFailures, usableAt } from './limits.js';
 import { evidenceSelection } from './external-evidence.js';
 import { activity, eventStream } from './activity.js';
 import { codexSession, escalationDecision, rejectApproval } from './codex-app-server.js';
@@ -582,11 +582,11 @@ export async function run(state, runner = runCodex, base = dataRoot, onProgress 
     }
     onProgress(state);
     if (waitLimits && state.status === 'limited' && state.selection?.selected === null) {
-      const resets = [state.selection.normal, state.selection.fallback].flatMap(candidate =>
-        Object.values(candidate?.rateLimits ?? {}).filter(Boolean).map(window => window.resetsAt));
-      if (!resets.length || resets.some(value => !Number.isFinite(value) || value <= 0)) break;
+      const minimum = readConfig().limits[state.selection.stage];
+      const resets = [state.selection.normal, state.selection.fallback].map(candidate => candidate && usableAt(candidate.rateLimits, minimum)).filter(Boolean);
+      if (!resets.length) break;
       const current = now();
-      const delay = Math.max(1000, Math.max(...resets) * 1000 + 60_000 - current);
+      const delay = Math.max(1000, Math.min(...resets) * 1000 + 60_000 - current);
       if (waitBudget.used + delay > 24 * 60 * 60 * 1000) break;
       state.limitWait = { until: new Date(current + delay).toISOString() };
       save(state, base);

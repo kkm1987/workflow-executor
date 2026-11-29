@@ -18,7 +18,7 @@ const help = `Workflow Executor (Node.js 22+ / Codex CLI)
   close <ID> [理由ファイル]       実行中以外の案件を終了
   clean [--cache]                停止中の案件の一時ファイルを削除
   step <ID>                     次の1工程を実行
-  run <ID> [--wait-limits] [--continue-changes]  回答待ち・失敗・完了まで工程を進める
+  run <ID> [--no-wait-limits] [--no-continue-changes]  回答待ち・失敗・完了まで工程を進める（既定で利用枠の回復を待ち、次のchangeへ続行）
   answer <ID> <回答ファイル> [--inquiry]  回答を保存（--inquiryは確認の質問）
   approve <ID> [--items <ID,...> [--defer-rest]] [条件ファイル]    承認待ちの項目を承認し、指定時は残りを保留
   grant <ID> [--network] [--path <ディレクトリ>]... [--command <コマンド>]...  権限要求を許可して再開
@@ -43,7 +43,7 @@ try {
     const runFlags = command === 'run' ? args.slice(1) : [];
     if ((counts[command] && args.length !== counts[command]) ||
       (command === 'run' && (!args[0] || args[0].startsWith('--') || new Set(runFlags).size !== runFlags.length ||
-        runFlags.some(flag => !['--wait-limits', '--continue-changes'].includes(flag)))) ||
+        runFlags.some(flag => !['--no-wait-limits', '--no-continue-changes'].includes(flag)))) ||
       (command === 'answer' && !(args.length === 2 || (args.length === 3 && args[2] === '--inquiry'))) ||
       (command === 'status' && !(args.length <= 1 || (args.length === 2 && args[0] !== '--all' && !args[0].startsWith('--') && args[1] === '--detail'))) ||
       (command === 'model' && ![3, 4].includes(args.length)) ||
@@ -120,8 +120,8 @@ try {
       else if (command === 'run') {
         runResult = await runCases(state, {
           reservation: release,
-          waitLimits: runFlags.includes('--wait-limits'),
-          continueChanges: runFlags.includes('--continue-changes'),
+          waitLimits: !runFlags.includes('--no-wait-limits'),
+          continueChanges: !runFlags.includes('--no-continue-changes'),
           onProgress: current => console.log(JSON.stringify(runProgress(current))),
         });
         state = runResult.state;

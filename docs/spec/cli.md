@@ -6,7 +6,7 @@
 |---|---|
 | `start <対象> <要求ファイル> [--model <工程> <モデル> [推論レベル]]... [--fallback <工程> <モデル> [推論レベル]]...` | 自由記述の要求で開始 |
 | `start-change <対象> [change名] [--store <id>] [--model ...]... [--fallback ...]...` | OpenSpec changeで開始。change名を省略すると候補から選定 |
-| `run <ID> [--wait-limits] [--continue-changes]` | 回答待ち・利用枠不足・失敗・完了まで進める。指定に応じて利用枠の回復を待ち、完了したchangeをアーカイブして次へ進む |
+| `run <ID> [--no-wait-limits] [--no-continue-changes]` | 回答待ち・利用枠不足・失敗・完了まで進める。既定で利用枠の回復を待ち、完了したchangeをアーカイブして次へ進む。`--no-wait-limits`で回復待ちを、`--no-continue-changes`で次のchangeへの続行を無効にする |
 | `step <ID>` | 次の1工程だけ実行（調査用） |
 | `status [ID \| --all]` | 状態を確認。一覧は終了を除外、`--all`で全件 |
 | `status <ID> --detail` | 履歴・回答・外部証拠・昇格履歴を含む詳細 |
@@ -30,7 +30,7 @@
 ```powershell
 node src/cli.js start C:\path\to\target agent-docs\request.md
 node src/cli.js start-change C:\path\to\target sample-change --model review gpt-6.2-sol high --fallback review claude-opus-5-5 medium
-node src/cli.js run <ID> --wait-limits --continue-changes
+node src/cli.js run <ID>
 node src/cli.js status <ID>
 node src/cli.js answer <ID> agent-docs\answer.md
 node src/cli.js model <ID> execute gpt-6-luna high

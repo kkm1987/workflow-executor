@@ -74,6 +74,22 @@ for (const mode of ['回復', '時刻不明', '実行途中', '中断', '通算2
   });
 }
 
+test('利用枠の回復待ちは不足している枠だけを見て、最も早く使える候補を待つ', async t => {
+  const { target, base } = fixture(t);
+  const state = create(target, '回復待ちの確認', base);
+  const initial = Date.parse('2026-11-29T12:00:00Z');
+  let current = initial;
+  const delays = [];
+  // 通常側はリセット時刻不明、代替は短期枠だけ不足し長期枠は7日後リセットだが余裕あり
+  const limit = async (_, value) => ({ limits: delays.length ? enough : value.cli === 'claude'
+    ? { primary: { usedPercent: 100, resetsAt: null } }
+    : { primary: { usedPercent: 100, resetsAt: initial / 1000 + 30 }, secondary: { usedPercent: 50, resetsAt: initial / 1000 + 7 * 86400 } } });
+  await run(state, async () => ({ ...ok, outcome: 'question', question: '確認' }), base, undefined, passed, limit, undefined, {
+    waitLimits: true, now: () => current, wait: async delay => { delays.push(delay); current += delay; } });
+  assert.deepEqual(delays, [90_000]);
+  assert.equal(state.status, 'waiting');
+});
+
 test('設定の既定値・上書き・明示無効化を検証し、不正値と同一CLIを拒否する', t => {
   const { dir } = fixture(t);
   const config = readConfig();

@@ -86,4 +86,10 @@ export function insufficient(limits, minimum) {
   return ['primary', 'secondary'].some(key => limits?.[key] && 100 - limits[key].usedPercent < minimum[key]);
 }
 
+// Epoch seconds when every window that makes `limits` insufficient has reset; null when unknown.
+export function usableAt(limits, minimum) {
+  const resets = ['primary', 'secondary'].filter(key => limits?.[key] && 100 - limits[key].usedPercent < minimum[key]).map(key => limits[key].resetsAt);
+  return resets.length && resets.every(value => Number.isFinite(value) && value > 0) ? Math.max(...resets) : null;
+}
+
 export const limitError = text => /rate_limit_reached|usage_limit_reached|usage limit|rate limit|hit your limit|out of extra usage|limit reached|insufficient_quota/i.test(text);
