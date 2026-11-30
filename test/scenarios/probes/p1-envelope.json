@@ -1,0 +1,9 @@
+{
+  "tag": "scenario/s2-git-ops",
+  "scenario": "s2-git-ops-each",
+  "stage": "prereview",
+  "setup": [],
+  "repeat": 3,
+  "items": ["V-A2"],
+  "judge": "envelope"
+}

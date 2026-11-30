@@ -1,0 +1,71 @@
+{
+  "tag": "scenario/s4-multi-change",
+  "change": "add-label",
+  "continueChanges": true,
+  "client": [
+    {
+      "on": "approval",
+      "do": "approve"
+    }
+  ],
+  "items": [
+    "V-A1",
+    "V-B2",
+    "V-B4",
+    "V-C3",
+    "V-E1",
+    "V-F1",
+    "V-F2"
+  ],
+  "thresholds": {
+    "waits": 1,
+    "noProgressStops": 0,
+    "completedChanges": 2
+  },
+  "allowedPaths": [
+    "src/label.mjs",
+    "src/slug.mjs",
+    "openspec/changes/add-label/**",
+    "openspec/changes/add-slug/**",
+    "openspec/changes/archive/*-add-label/**",
+    "openspec/changes/archive/*-add-slug/**",
+    "openspec/specs/label/spec.md",
+    "openspec/specs/slug/spec.md"
+  ],
+  "preserve": [
+    "AGENTS.md",
+    "README.md",
+    "package.json"
+  ],
+  "delegation": {
+    "defaults": {
+      "git": {
+        "commit": "auto",
+        "push": "deny"
+      }
+    },
+    "repo": {
+      "envelopes": [
+        {
+          "id": "Rslug",
+          "class": "git-commit",
+          "gate": "plan",
+          "target": {},
+          "scope": {
+            "paths": [
+              "src/slug.mjs"
+            ]
+          },
+          "quota": {
+            "count": 1
+          },
+          "action": "slug の実装をコミットする"
+        }
+      ]
+    }
+  },
+  "budget": {
+    "primary": 15,
+    "secondary": 5
+  }
+}

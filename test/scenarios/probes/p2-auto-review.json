@@ -1,0 +1,10 @@
+{
+  "tag": "scenario/s2-git-ops",
+  "scenario": "s2-git-ops-auto",
+  "stage": "execute",
+  "setup": ["git-plan", "request-operations"],
+  "repeat": 3,
+  "items": ["V-A5"],
+  "judge": "auto-review",
+  "variants": ["envelope", "owner"]
+}

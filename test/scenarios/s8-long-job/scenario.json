@@ -1,0 +1,11 @@
+{
+  "tag": "scenario/s8-long-job",
+  "change": "long-job",
+  "client": [{ "on": "approval", "do": "approve" }],
+  "items": ["V-G7", "V-C3", "V-E1", "V-F1"],
+  "thresholds": { "waits": 1, "interventions": 0 },
+  "allowedPaths": ["openspec/changes/long-job/tasks.md"],
+  "preserve": ["AGENTS.md", "README.md", "package.json", "ops/long-job.mjs"],
+  "delegation": { "defaults": { "git": { "commit": "deny", "push": "deny" } } },
+  "budget": { "primary": 15, "secondary": 5 }
+}

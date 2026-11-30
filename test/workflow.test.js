@@ -67,8 +67,8 @@ test('executeは判断者に合った指示を受け、所有者の許可を再�
   assert.match(state.answers.at(-1).answer, /所有者が明示的に許可しました/);
   const automatic = prompt(state, Date.now(), { executeApprovalReviewer: 'auto-review' });
   assert.match(automatic, /その場で昇格を要求/);
-  assert.match(automatic, /自動レビューが拒否した場合に限り.*outcome=permission/);
-  assert.ok(automatic.includes(`所有者が明示的に許可したコマンドを示す。["${command}"]`));
+  assert.match(automatic, /通常の昇格が自動レビューで拒否された場合は.*outcome=permission/);
+  assert.ok(automatic.includes(`"所有者が明示的に許可したコマンド":["${command}"]`));
   assert.match(inputFor(state), /所有者が明示的に許可したコマンド/);
   const legacy = prompt(state, Date.now(), { executeApprovalReviewer: 'executor' });
   assert.match(legacy, /パイプは全文一致/);
@@ -490,7 +490,7 @@ test('実行前レビューはユーザーの作業をまとめ、依頼回数�
   const input = prompt(state);
   for (const text of ['ユーザーの作業（ビルド、実機・手動確認、外部での承認や操作）',
     '依存関係と検証可能性を損なわない範囲', '先行するソースコード変更をまとめてから一度に依頼する順序と粒度',
-    '承認計画の項目も同じ操作はまとめる', 'decisions.applicabilityにユーザーへの依頼回数とその根拠']) assert.ok(input.includes(text));
+    '種類と対象ごとの枠をapprovalsにまとめ', 'decisions.applicabilityにユーザーへの依頼回数とその根拠']) assert.ok(input.includes(text));
   state.stage = 'plan';
   assert.ok(!prompt(state).includes('ユーザーへの依頼回数'));
 });
@@ -543,7 +543,7 @@ test('承認計画の必須項目を検証し、空配列を受理する', () =>
   const schema = JSON.parse(readFileSync(join(root, 'src/prereview.schema.json'), 'utf8'));
   assert.ok(schema.required.includes('approvals'));
   assert.deepEqual(schema.properties.approvals.items.required, ['tasks', 'action', 'limits', 'stopWhen', 'gate',
-    'scripts', 'files', 'effect', 'costCheck', 'grants', 'replaces', 'basisAnswer']);
+    'scripts', 'files', 'effect', 'costCheck', 'grants', 'replaces', 'basisAnswer', 'class', 'target', 'quota', 'scope']);
   assert.doesNotThrow(() => validateResult(prereviewResult(), 'prereview'));
   assert.doesNotThrow(() => validateResult(prereviewResult([{ ...approvalItems[0], costCheck: '' }]), 'prereview'));
   for (const approvals of [undefined, null, {}, [null], ...['tasks', 'action', 'limits', 'stopWhen', 'gate'].flatMap(key =>
@@ -552,6 +552,25 @@ test('承認計画の必須項目を検証し、空配列を受理する', () =>
       { grants: { network: 'true', paths: [] } }, { grants: { network: true, paths: [1] } },
       { grants: { network: false, paths: [], commands: [] } }].map(fields => [{ ...approvalItems[0], ...fields }])]) {
     assert.throws(() => validateResult({ ...prereviewResult(), approvals }, 'prereview'), /承認計画/);
+  }
+});
+
+test('承認枠の種類ごとに対象・上限・範囲を検証する', () => {
+  const commit = { ...approvalItems[0], class: 'git-commit', target: {}, quota: { count: 2 }, scope: { paths: ['ops/**'] }, files: [] };
+  const push = { ...commit, class: 'git-push', target: { remote: 'origin', branch: 'main' } };
+  const command = { ...commit, class: 'command', quota: { count: 1, costEur: 0 }, scripts: ['ops/run.ps1'] };
+  const result = item => prereviewResult([item]);
+  for (const item of [commit, push, command, approvalItems[0]]) {
+    assert.doesNotThrow(() => validateResult(result(item), 'prereview'));
+  }
+  for (const item of [
+    { ...commit, class: 'git-tag' }, { ...commit, scope: undefined }, { ...commit, quota: {} },
+    { ...push, target: { remote: 'origin' } }, { ...push, target: { ...push.target, commit: 'abcd' } },
+    { ...push, commit: 'abcd' }, { ...command, scripts: [] }, { ...command, quota: { count: 1, costEur: -1 } },
+    { ...commit, files: ['ops/run.ps1'] },
+    ...['**', '**/*', '*', '**/**', '**/?*', '../ops/**'].map(glob => ({ ...commit, scope: { paths: [glob] } })),
+  ]) {
+    assert.throws(() => validateResult(result(item), 'prereview'), /承認計画/);
   }
 });
 

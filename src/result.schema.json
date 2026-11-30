@@ -8,8 +8,51 @@
     "question": { "type": "string" },
     "permission": {
       "type": "object",
-      "properties": { "network": { "type": "boolean" }, "paths": { "type": "array", "items": { "type": "string" } }, "commands": { "type": "array", "items": { "type": "string", "minLength": 1 } } },
-      "required": ["network", "paths", "commands"],
+      "properties": {
+        "network": { "type": "boolean" },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "commands": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "operations": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "item": { "type": "string" },
+                  "class": { "type": "string", "enum": ["git-push"] },
+                  "commit": { "type": "string" }
+                },
+                "required": ["item", "class", "commit"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "item": { "type": "string" },
+                  "class": { "type": "string", "enum": ["git-commit"] },
+                  "files": { "type": "array", "items": { "type": "string" } },
+                  "message": { "type": "string" }
+                },
+                "required": ["item", "class", "files", "message"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "item": { "type": "string" },
+                  "class": { "type": "string", "enum": ["command"] },
+                  "command": { "type": "string" },
+                  "costEur": { "type": ["number", "null"], "minimum": 0 }
+                },
+                "required": ["item", "class", "command", "costEur"],
+                "additionalProperties": false
+              }
+            ]
+          }
+        }
+      },
+      "required": ["network", "paths", "commands", "operations"],
       "additionalProperties": false
     },
     "decisions": {

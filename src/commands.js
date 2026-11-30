@@ -57,10 +57,10 @@ export function commandSpec(command, args) {
   return [command, args];
 }
 
-export function capture(command, args, cwd, timeout = 15_000) {
+export function capture(command, args, cwd, timeout = 15_000, env) {
   const [file, argv] = commandSpec(command, args);
   return new Promise((resolve, reject) => {
-    execFile(file, argv, { cwd, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, argv, { cwd, timeout, env, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) { error.stdout = stdout; error.stderr = stderr; reject(error); }
       else resolve(stdout);
     });

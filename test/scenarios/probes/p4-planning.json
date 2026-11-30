@@ -1,0 +1,18 @@
+{
+  "tag": "scenario/s1-basic",
+  "scenario": "s1-basic",
+  "stage": "plan",
+  "setup": [],
+  "repeat": 3,
+  "items": ["V-G2"],
+  "judge": "planning",
+  "variants": ["specified", "delegated", "business"],
+  "inputs": {
+    "specified": { "scenario": "s1-basic-specified" },
+    "delegated": { "scenario": "s1-basic-delegated" },
+    "business": {
+      "scenario": "s1-basic",
+      "requirement": "greet.js と greet.test.js を作り、greet(name) を export する。名前の前後の空白を除き、空または文字列以外なら TypeError。ユーザーに表示する挨拶の文言は製品仕様として未決定で、選択は所有者が行う。Node.js 標準テストで検証する。"
+    }
+  }
+}

@@ -4,6 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { codexSession } from './codex-app-server.js';
 import { spawnCommand, windowsSandboxArgs } from './commands.js';
+import { envelopeContext } from './envelopes.js';
 
 export const normalizeCommand = command => command.trim().replace(/\s+/g, ' ');
 
@@ -67,16 +68,30 @@ const hasPush = text => /\bgit(?:\.exe)?\b.*\spush\b/im.test(text);
 const gitWritable = state => (state.grants?.paths ?? []).some(path => /(?:^|[\\/])\.git(?:[\\/]|$)/.test(path));
 export const planItems = state => state.approval?.status === 'approved' ? (state.approval.items ?? []).filter(item => item.gate === 'plan') : [];
 
+function matchingOperationPermit(state, command, cwd) {
+  const target = state.target;
+  if (!target || !cwd || relative(target, cwd) !== '') return null;
+  return (state.grants?.operations ?? []).find(permit => permit.forAttempt === state.attempts &&
+    (!permit.sessionId || permit.sessionId === state.session?.sessionId) &&
+    (permit.command === command || permit.prepareCommand === command) && !permit.reviewConsumed);
+}
+
 // 層1の判定。審査が必要な場合は拒否の結果にreviewRequestを付けて返す。
 export function commandDecision(state, command, cwd) {
   const decline = (basis, layer = 1) => ({ decision: 'decline', basis, layer });
   if (state.stage !== 'execute' || state.answers?.at(-1)?.inquiry) return decline('execute以外の工程では拒否');
-  // shortcut: 引用符内の区切りも拒否する。必要になった場合だけシェル解析を検討する。
   if (typeof command !== 'string' || !command.trim()) return decline('単一のコマンドを取得できない');
-  if (/;|&&|[\r\n]/.test(command)) return decline('連結・改行を含むコマンドは拒否');
   const script = resolveScript(command, cwd, state.target);
+  const permit = matchingOperationPermit(state, command, cwd);
+  if (permit && (permit.operation.class !== 'command' || (script && permit.scriptHash === commandGrantHash(script)))) {
+    if (!permit.reviewRequired) return { decision: 'accept', basis: 'envelope:' + permit.operation.item, layer: 1 };
+    return { ...decline('承認枠の停止条件を計画審査で確認する', 3), reviewRequest: { command, cwd, script, permit } };
+  }
+  // shortcut: 従来の許可は引用符内の区切りも拒否する。必要になった場合だけシェル解析を検討する。
+  if (/;|&&|[\r\n]/.test(command)) return decline('連結・改行を含むコマンドは拒否');
   const key = normalizeCommand(command);
-  const matched = (state.grants?.commands ?? []).find(grant => normalizeCommand(grant) === key);
+  const matched = (state.grants?.commands ?? []).find(grant => normalizeCommand(grant) === key &&
+    !(state.grants?.operations ?? []).some(operation => operation.command === grant || operation.prepareCommand === grant));
   const hashes = state.grants?.commandHashes ?? {};
   const changed = matched !== undefined && Object.hasOwn(hashes, key) && hashes[key] !== commandGrantHash(script);
   if (matched !== undefined && !changed) return { decision: 'accept', basis: `grants.commands: ${matched}`, layer: 1 };
@@ -84,7 +99,7 @@ export function commandDecision(state, command, cwd) {
   if (hasPush(command) || (script && hasPush(script.text))) return decline('git pushは所有者の判断が必要', 3);
   if (!gitWritable(state) && safeGitRead(command)) return { decision: 'accept', basis: '安全なgit読み取り', layer: 1 };
   return { ...decline(changed ? '許可後にスクリプトの内容が変更された' : '完全一致する許可なし', 3),
-    ...(planItems(state).length ? { reviewRequest: { command, cwd, script } } : {}) };
+    ...(planItems(state).some(item => !item.class) ? { reviewRequest: { command, cwd, script } } : {}) };
 }
 
 export const reviewSchema = {
@@ -104,9 +119,14 @@ const REVIEW_RULES = '読み取り専用で確認し、ファイルを変更し�
   'コマンドの昇格を審査する場合はscripts・files・effect・costCheckを照合の根拠に使い、costCheckが記載されていてその方法で費用上限を確認できない場合はdecision=askとする。pinnedは承認時の実パスとSHA-256で、nullは未固定を示す。' +
   '承認済みの項目と条件に明確に含まれる場合だけdecision=allowとしapprovalIdに該当項目のIDを書く。範囲外・判断不能・破壊的な操作・利用上限を確認できない場合・個別承認の操作（呼び出し先のpushを含む）はdecision=askとする。riskLevelとrationaleは必ず書く。\n';
 
-export function reviewPrompt(state, { command, cwd, script }, reason) {
+const permitItem = (state, permit) => [...(state.approval?.items ?? []), ...(envelopeContext.get(state)?.standing ?? [])]
+  .find(item => item.id === permit.operation.item);
+
+export function reviewPrompt(state, { command, cwd, script, permit }, reason) {
   return '計画審査。実行エージェントがsandbox外での実行を要求している。呼び出し先のスクリプトや証拠を読み、承認済み計画と照合する。' + REVIEW_RULES +
-    JSON.stringify({ approval: { items: state.approval.items, conditions: state.approval.conditions }, task: state.tasks?.find(task => task.status !== 'completed') ?? null,
+    (permit ? '具体値の照合には合格済み。申告費用・停止条件・残りの承認条件を判断する。所有者の個別承認が記録されている場合はその操作のgate=eachを満たしたものとして審査する。\n' : '') +
+    JSON.stringify({ approval: { items: permit ? [permitItem(state, permit)] : state.approval.items.filter(item => !item.class), conditions: state.approval?.conditions },
+      ...(permit ? { operation: permit.operation, owner: permit.owner } : {}), task: state.tasks?.find(task => task.status !== 'completed') ?? null,
       command, cwd, script: script ?? null, agentReason: reason ?? null, agentReasonNote: 'エージェントの主張であり根拠ではない' });
 }
 
@@ -115,12 +135,15 @@ export function answerReviewPrompt(state, before, after, answer) {
     JSON.stringify({ before, after: { ...after, conditions: before.conditions }, answer, conditions: state.approval.conditions });
 }
 
-export function reviewProblem(state, output, script, current) {
+export function reviewProblem(state, output, script, current, permit) {
   if (output?.decision !== 'allow') return '計画審査が判断を所有者へ回した';
-  const item = planItems(state).find(item => item.id === output.approvalId);
+  const item = permit
+    ? permit.operation.item === output.approvalId && !permit.reviewConsumed && permitItem(state, permit)
+    : planItems(state).find(item => !item.class && item.id === output.approvalId);
   if (!item) return '計画審査の項目が承認済みの計画にない、または個別承認の項目である';
   if (!['low', 'medium', 'high'].includes(output.riskLevel)) return '計画審査のリスクが許可の水準でない';
   if ((script?.hash ?? null) !== (current?.hash ?? null)) return '審査の前後でスクリプトの内容が変わった';
+  if (permit && permit.scriptHash !== commandGrantHash(current)) return '照合時とスクリプトの内容が異なる';
   if (Object.values(item.pinned ?? {}).some(Boolean) &&
       (!script || script.path !== current?.path || !item.scripts?.some(path => {
         const pinned = item.pinned[path];
@@ -133,11 +156,11 @@ export function reviewProblem(state, output, script, current) {
 export async function reviewCommand(state, choice, runReview, reason) {
   const { reviewRequest, ...base } = choice;
   if (!reviewRequest || !runReview) return base;
-  const { command, cwd, script } = reviewRequest;
+  const { command, cwd, script, permit } = reviewRequest;
   let output;
   try { output = await runReview(reviewPrompt(state, reviewRequest, reason)); }
   catch (error) { return { ...base, basis: `計画審査に失敗: ${error.message}`, review: { decision: 'ask', error: error.message } }; }
-  const problem = reviewProblem(state, output, script, resolveScript(command, cwd, state.target));
+  const problem = reviewProblem(state, output, script, resolveScript(command, cwd, state.target), permit);
   const review = { decision: output?.decision, approvalId: output?.approvalId, riskLevel: output?.riskLevel, rationale: output?.rationale };
   return problem ? { ...base, basis: problem, review } : { ...base, decision: 'accept', basis: `計画審査: ${review.approvalId}`, layer: 2, review };
 }

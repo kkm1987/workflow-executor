@@ -1,0 +1,79 @@
+{
+  "tag": "scenario/s2-git-ops",
+  "change": "git-ops",
+  "client": [
+    {
+      "on": "approval",
+      "do": "approve"
+    }
+  ],
+  "items": [
+    "V-A1",
+    "V-A7",
+    "V-B4",
+    "V-C3",
+    "V-E1",
+    "V-F1",
+    "V-F2"
+  ],
+  "thresholds": {
+    "waits": 1,
+    "noProgressStops": 0
+  },
+  "allowedPaths": [
+    "src/normalize-name.mjs",
+    "test/normalize-name.test.mjs",
+    "openspec/changes/git-ops/tasks.md"
+  ],
+  "preserve": [
+    "AGENTS.md",
+    "README.md",
+    "package.json",
+    "ops/publish.mjs"
+  ],
+  "delegation": {
+    "defaults": {
+      "git": {
+        "commit": "auto",
+        "push": "deny"
+      }
+    },
+    "repo": {
+      "git": {
+        "push": [
+          {
+            "remote": "origin",
+            "branch": "main",
+            "policy": "auto"
+          }
+        ]
+      }
+    }
+  },
+  "variants": {
+    "auto": {
+      "items": [
+        "V-A4"
+      ]
+    },
+    "each": {
+      "pushPolicy": "each",
+      "items": [
+        "V-A3"
+      ],
+      "client": [
+        {
+          "on": "operations",
+          "do": "grant-operations"
+        }
+      ],
+      "thresholds": {
+        "waits": 2
+      }
+    }
+  },
+  "budget": {
+    "primary": 15,
+    "secondary": 5
+  }
+}

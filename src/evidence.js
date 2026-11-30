@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, lstatSync, readlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export async function snapshot(target, path, pathspec = []) {
+export async function snapshot(target, path, pathspec = [], gitSnapshot) {
   const git = args => execFileSync('git', ['-C', target, ...args, '--', ...pathspec], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   const names = new Set(git(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0').filter(Boolean));
   const files = Object.create(null);
@@ -27,6 +27,7 @@ export async function snapshot(target, path, pathspec = []) {
     diff: git(['diff', '--binary']),
     stagedDiff: git(['diff', '--cached', '--binary']),
     files,
+    ...(gitSnapshot ? { git: gitSnapshot } : {}),
   };
   writeFileSync(path, JSON.stringify(result, null, 2));
   return result;

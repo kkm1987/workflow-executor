@@ -1,0 +1,11 @@
+{
+  "extends": "s5-unattended",
+  "verify": "s5-unattended",
+  "items": ["V-H1", "V-G5", "V-C3", "V-E1", "V-F1", "V-F2"],
+  "thresholds": {},
+  "repeat": 1,
+  "variants": {
+    "2": { "tag": "scenario/s6-scale-2", "scaleTasks": 2 },
+    "8": { "tag": "scenario/s6-scale-8", "scaleTasks": 8 }
+  }
+}

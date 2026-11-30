@@ -8,6 +8,10 @@
 
 `permission.commands`は昇格が拒否されたコマンドの全文。`permission.scripts`があればパス・ハッシュと内容も読む。委任記録またはクライアントが明示的に許した同一コマンドだけを、理由・拒否時の影響と照合する。既に明示された同一の許可は本体の再発条件に該当しない限り確認し直さない。確認が必要なときは理由、影響、コマンド全文、該当するスクリプトの情報を示す。判断の記録の後、`node src/cli.js grant <ID> --command "<コマンド全文>"`で登録し、runで同じセッションに戻って同じ文字列を再実行する。複数指定できる。昇格の許可には`grant`を使う。
 
+## 承認枠の操作が含まれる場合
+
+`permission.operations`は実行前の操作要求。`permission.match`で項目ID、種類、具体値、照合結果と理由を確かめる。pushではcommitと変更ファイル、commandでは全文と申告費用を確認する。個別承認・照合不能・許可後の拒否の判断は[操作の判断](approvals.md#操作の判断)に従う。
+
 executeの既定はCodexの自動レビュー。保存済みのコマンド許可は入力と再開時の回答に含まれ、昇格の判断に使われる。`workflow.config.json`で`executeApprovalReviewer: "executor"`を選ぶと、決定的な判定・計画審査・所有者の3層を使う。空白を正規化した全文一致と許可時のスクリプトの内容を要求ごとに照合する。
 
 `status <ID> --detail`の`grants.commands`、昇格履歴と`escalationCounts`、`approvalItems`、`execpolicyRules`で調べる。規則の`path`・`count`は利用者と対象のallow行の記録。承認要求なしの実行に影響し得るので既存規則の確認はクライアントに委ねる。規則の削除・変更は行わない。読み取り失敗は`error`を見る。

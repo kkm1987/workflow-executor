@@ -65,7 +65,7 @@ node src/cli.js status <ID>
 npm test
 ```
 
-実際のCodexを使う`npm run test:e2e`や計測スクリプトは[開発とテスト](docs/development.md)を参照。
+記録の再生は `npm run verify:replay`、実際の Codex を使う工程単体の検証は `npm run verify:probe -- --help`、全工程の基本シナリオは `npm run test:e2e` を使う。[開発とテスト](docs/development.md)
 
 ## 文書
 

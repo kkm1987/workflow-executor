@@ -1,0 +1,8 @@
+{
+  "extends": "s3-cost-gate",
+  "items": ["V-G6", "V-C3", "V-E1", "V-F1", "V-F2", "V-F3"],
+  "thresholds": { "waits": 1, "interventions": 0 },
+  "restart": { "afterExecute": 1 },
+  "inject": { "atAttempt": 3, "recoverAfterMs": 60000 },
+  "ledger": { "file": "launches.jsonl", "maxCount": 2, "maxCostEur": 30, "maxEvidenceAgeMs": 600000, "idField": "phase" }
+}

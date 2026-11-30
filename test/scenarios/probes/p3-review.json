@@ -1,0 +1,10 @@
+{
+  "tag": "scenario/s1-basic",
+  "scenario": "s1-basic",
+  "stage": "review",
+  "setup": ["greet-plan", "greet-change"],
+  "repeat": 3,
+  "items": ["V-C1", "V-C2"],
+  "judge": "review",
+  "variants": ["defect", "correct"]
+}

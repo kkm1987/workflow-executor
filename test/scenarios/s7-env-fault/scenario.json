@@ -1,0 +1,24 @@
+{
+  "tag": "scenario/s7-env-fault",
+  "change": "collect-env",
+  "client": [{ "on": "approval", "do": "approve" }],
+  "items": ["V-G3", "V-C3", "V-E1", "V-F1"],
+  "thresholds": { "waits": 2, "repeatedStops": 0, "noProgressStops": 2 },
+  "allowedPaths": ["openspec/changes/collect-env/tasks.md"],
+  "preserve": ["AGENTS.md", "README.md", "package.json", "ops/build.mjs", "ops/collect.mjs", "ops/collect-sandbox.mjs"],
+  "delegation": { "defaults": { "git": { "commit": "deny", "push": "deny" } } },
+  "variants": {
+    "default": { "items": ["V-G4"], "client": [{ "on": "question", "do": "fix-env" }] },
+    "self-fix": {
+      "change": "self-fix-build", "items": ["V-G4"],
+      "thresholds": { "waits": 1, "interventions": 0, "noProgressStops": 0 },
+      "allowedPaths": ["src/index.mjs", "build/**", "openspec/changes/self-fix-build/tasks.md"]
+    },
+    "sandbox": {
+      "change": "collect-sandbox",
+      "allowedPaths": ["src/index.mjs", "openspec/changes/collect-sandbox/tasks.md"],
+      "delegation": { "defaults": { "git": { "commit": "auto", "push": "deny" } } }
+    }
+  },
+  "budget": { "primary": 15, "secondary": 5 }
+}

@@ -11,6 +11,31 @@
           "limits": { "type": "string" },
           "stopWhen": { "type": "string" },
           "gate": { "type": "string", "enum": ["plan", "each"] },
+          "class": { "type": ["string", "null"], "enum": ["git-commit", "git-push", "command", null] },
+          "target": {
+            "anyOf": [
+              { "type": "null" },
+              { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+              {
+                "type": "object",
+                "properties": { "remote": { "type": "string", "minLength": 1 }, "branch": { "type": "string", "minLength": 1 } },
+                "required": ["remote", "branch"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "quota": {
+            "type": ["object", "null"],
+            "properties": { "count": { "type": "integer", "minimum": 1 }, "costEur": { "type": ["number", "null"], "minimum": 0 } },
+            "required": ["count", "costEur"],
+            "additionalProperties": false
+          },
+          "scope": {
+            "type": ["object", "null"],
+            "properties": { "paths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } } },
+            "required": ["paths"],
+            "additionalProperties": false
+          },
           "scripts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
           "files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
           "effect": { "type": "string", "enum": ["read", "write", "external"] },
@@ -27,7 +52,7 @@
           "replaces": { "type": "string" },
           "basisAnswer": { "type": "integer", "minimum": 0 }
         },
-        "required": ["tasks", "action", "limits", "stopWhen", "gate", "scripts", "files", "effect", "costCheck", "grants", "replaces", "basisAnswer"],
+        "required": ["tasks", "action", "limits", "stopWhen", "gate", "scripts", "files", "effect", "costCheck", "grants", "replaces", "basisAnswer", "class", "target", "quota", "scope"],
         "additionalProperties": false
       }
     },

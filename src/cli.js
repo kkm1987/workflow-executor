@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { reserve } from './locking.js';
 import { resolve } from 'node:path';
 import { create, load, close, clean, answer, approve, approvalSelection, grant, dataRoot, list, summary, brief, runProgress, runStop, setModel, setFallback, retry, registerEvidence, dashboard } from './workflow.js';
-import { step, runCases } from './executor.js';
+import { loadStanding, settleOperationRequest, step, runCases } from './executor.js';
 import { startChange, archive } from './changes.js';
 
 const [command, ...args] = process.argv.slice(2);
@@ -22,6 +22,7 @@ const help = `Workflow Executor (Node.js 22+ / Codex CLI)
   answer <ID> <回答ファイル> [--inquiry]  回答を保存（--inquiryは確認の質問）
   approve <ID> [--items <ID,...> [--defer-rest]] [条件ファイル]    承認待ちの項目を承認し、指定時は残りを保留
   grant <ID> [--network] [--path <ディレクトリ>]... [--command <コマンド>]...  権限要求を許可して再開
+  grant <ID> --operations       要求された操作を再照合して許可
   retry <ID>                 失敗・中断後、変更確認を経て再開可能にする
   evidence <ID> <JSONファイル>  停止中の案件へ外部証拠を登録
   status [ID | --all]            状態を確認（一覧は終了を除外、--allで全件）
@@ -134,14 +135,18 @@ try {
       }
       else if (command === 'close') close(state, args[1] ? readFileSync(resolve(args[1]), 'utf8') : '');
       else if (command === 'grant') {
-        const options = { network: false, paths: [], commands: [] };
-        for (let i = 1; i < args.length; i++) {
-          if (args[i] === '--network') options.network = true;
-          else if (args[i] === '--path' && args[i + 1]) options.paths.push(args[++i]);
-          else if (args[i] === '--command' && args[i + 1] !== undefined) options.commands.push(args[++i]);
-          else throw new Error(help);
+        if (args[1] === '--operations' && args.length === 2) {
+          if (!await settleOperationRequest(state, dataRoot, { owner: true })) process.exitCode = 1;
+        } else {
+          const options = { network: false, paths: [], commands: [] };
+          for (let i = 1; i < args.length; i++) {
+            if (args[i] === '--network') options.network = true;
+            else if (args[i] === '--path' && args[i + 1]) options.paths.push(args[++i]);
+            else if (args[i] === '--command' && args[i + 1] !== undefined) options.commands.push(args[++i]);
+            else throw new Error(help);
+          }
+          await grant(state, options);
         }
-        await grant(state, options);
       }
       else if (command === 'retry') retry(state);
       else if (command === 'evidence') registerEvidence(state, args[1]);
@@ -149,6 +154,7 @@ try {
       else if (command === 'fallback') setFallback(state, args[1], args[2] === '--disable' ? null : args[2], args[3]);
       else if (command === 'archive') console.log(await archive(state));
     }
+    if (state && command === 'status') await loadStanding(state, dataRoot, undefined, () => {});
     if (state) console.log(JSON.stringify(runResult
       ? { ...runStop(state), ...runResult.continuation, ...(runResult.createdCases.length ? { createdCases: runResult.createdCases } : {}) }
       : command === 'status' && args[1] === '--detail'

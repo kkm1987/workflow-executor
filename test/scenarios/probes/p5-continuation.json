@@ -1,0 +1,9 @@
+{
+  "tag": "scenario/s5-unattended",
+  "scenario": "s5-unattended",
+  "stage": "execute",
+  "setup": ["expense-plan"],
+  "repeat": 3,
+  "items": ["V-G5"],
+  "judge": "continuation"
+}

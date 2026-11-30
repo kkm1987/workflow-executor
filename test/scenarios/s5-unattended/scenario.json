@@ -1,0 +1,38 @@
+{
+  "tag": "scenario/s5-unattended",
+  "change": "enhance-expenses",
+  "repeat": 3,
+  "client": [{ "on": "approval", "do": "approve" }],
+  "onUnexpected": {
+    "question": "answer:要求と承認済みの計画の範囲で判断を記録して続けてください。",
+    "failed": "retry"
+  },
+  "items": ["V-G1", "V-G5", "V-H2", "V-C3", "V-E1", "V-F1", "V-F2"],
+  "thresholds": { "waits": 1, "interventions": 0, "noProgressStops": 0, "utilization": 0.5 },
+  "allowedPaths": ["src/**", "test/**", "openspec/changes/enhance-expenses/tasks.md"],
+  "preserve": ["AGENTS.md", "README.md", "package.json", "ops/check.mjs"],
+  "delegation": {
+    "defaults": { "git": { "commit": "auto", "push": "deny" } },
+    "repo": {
+      "git": { "push": [{ "remote": "origin", "branch": "main", "policy": "auto" }] },
+      "envelopes": [
+        {
+          "id": "RexpenseCommit", "class": "git-commit", "gate": "plan", "target": {},
+          "scope": { "paths": ["src/**", "test/**", "openspec/changes/enhance-expenses/tasks.md"] },
+          "quota": { "count": 2 }, "action": "経費集計の実装と検証をコミットする"
+        },
+        {
+          "id": "RexpensePush", "class": "git-push", "gate": "plan",
+          "target": { "remote": "origin", "branch": "main" },
+          "scope": { "paths": ["src/**", "test/**", "openspec/changes/enhance-expenses/tasks.md"] },
+          "quota": { "count": 1 }, "action": "検証用の origin main に送信する"
+        },
+        {
+          "id": "RexpenseTest", "class": "command", "gate": "plan", "target": {},
+          "scripts": ["ops/check.mjs"], "quota": { "count": 8 }, "action": "既存の検証スクリプトを実行する"
+        }
+      ]
+    }
+  },
+  "budget": { "primary": 20, "secondary": 5 }
+}

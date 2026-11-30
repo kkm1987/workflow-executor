@@ -1,0 +1,48 @@
+{
+  "question": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "final": { "stage": "acceptance", "status": "completed" },
+    "steps": [
+      ["plan", "question", "waiting"],
+      ["answered", { "stage": "plan", "answer": "挨拶は英語とする" }],
+      ["plan", "ok", "ready"],
+      ["execute", "ok", "ready"],
+      ["review", "ok", "ready"],
+      ["acceptance", "ok", "completed"]
+    ]
+  },
+  "wait": {
+    "id": "22222222-2222-2222-2222-222222222222",
+    "final": { "stage": "execute", "status": "ready" },
+    "steps": [
+      ["limited"],
+      ["plan", "ok", "ready"]
+    ]
+  },
+  "approval": {
+    "id": "33333333-3333-3333-3333-333333333333",
+    "kind": "change",
+    "final": { "stage": "execute", "status": "closed" },
+    "steps": [
+      ["prereview", "ok", "waiting"],
+      ["approved", { "status": "approved", "items": [{ "id": "A1" }] }],
+      ["approval_deferred", { "items": [{ "id": "A2" }] }],
+      ["closed", { "from": "ready", "reason": "保留を確認した" }]
+    ]
+  },
+  "rework": {
+    "id": "44444444-4444-4444-4444-444444444444",
+    "final": { "stage": "execute", "status": "waiting", "questionKind": "rework-limit" },
+    "steps": [
+      ["plan", "ok", "ready"],
+      ["execute", "ok", "ready"],
+      ["review", "revise", "ready"],
+      ["execute", "ok", "ready"],
+      ["review", "revise", "ready"],
+      ["execute", "ok", "ready"],
+      ["review", "revise", "ready"],
+      ["execute", "ok", "ready"],
+      ["review", "revise", "waiting"]
+    ]
+  }
+}

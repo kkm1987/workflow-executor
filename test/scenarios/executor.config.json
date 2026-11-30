@@ -1,0 +1,30 @@
+{
+  "models": {
+    "request": {
+      "plan": { "model": "gpt-6.2-sol", "effort": "medium" },
+      "execute": { "model": "gpt-6.2-sol", "effort": "low" },
+      "review": { "model": "gpt-6-luna", "effort": "high" },
+      "acceptance": { "model": "gpt-6-luna", "effort": "high" }
+    },
+    "change": {
+      "prereview": { "model": "gpt-6.2-sol", "effort": "medium" },
+      "execute": { "model": "gpt-6.2-sol", "effort": "low" },
+      "review": { "model": "gpt-6-luna", "effort": "high" },
+      "acceptance": { "model": "gpt-6-luna", "effort": "high" }
+    }
+  },
+  "executeApprovalReviewer": "auto-review",
+  "codexDisabledSkills": {
+    "*": ["workflow-executor", "openspec:openspec-apply-change", "openspec-apply-change"],
+    "execute": ["openspec:kkm-openspec"],
+    "review": ["openspec:kkm-openspec"],
+    "acceptance": ["openspec:kkm-openspec"]
+  },
+  "limits": {
+    "plan": { "primary": 20, "secondary": 10 },
+    "prereview": { "primary": 20, "secondary": 10 },
+    "execute": { "primary": 20, "secondary": 10 },
+    "review": { "primary": 10, "secondary": 5 },
+    "acceptance": { "primary": 10, "secondary": 5 }
+  }
+}

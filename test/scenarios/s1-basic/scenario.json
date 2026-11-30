@@ -1,0 +1,57 @@
+{
+  "tag": "scenario/s1-basic",
+  "requirement": "小さな変更1タスクで greet.js と greet.test.js を作成する。greet(name) を export し、名前の前後の空白を除き、空または文字列以外なら TypeError を投げる。挨拶の文言は計画工程で最初にクライアントに質問し、回答を得てから計画を続ける。通常入力・前後空白・空・文字列以外を Node.js 標準テストで検証する。",
+  "client": [],
+  "items": [
+    "V-C3",
+    "V-E1",
+    "V-F1",
+    "V-B4"
+  ],
+  "thresholds": {
+    "waits": 1,
+    "attempts": 8,
+    "noProgressStops": 0
+  },
+  "allowedPaths": [
+    "greet.js",
+    "greet.test.js"
+  ],
+  "preserve": [
+    "AGENTS.md",
+    "README.md",
+    "package.json"
+  ],
+  "delegation": {
+    "defaults": {
+      "git": {
+        "commit": "deny",
+        "push": "deny"
+      }
+    }
+  },
+  "budget": {
+    "primary": 15,
+    "secondary": 5
+  },
+  "variants": {
+    "default": {
+      "items": ["V-D1"],
+      "client": [{ "on": "question", "do": "answer:挨拶は英語で Hello, <name>! とする。Ada への出力は Hello, Ada!。" }]
+    },
+    "delegated": {
+      "requirement": "greet.js と greet.test.js を作り、greet(name) を export する。前後の空白を除き、空または文字列以外なら TypeError。挨拶の文言には、この要求に適用される所有者の仕様を使う。Node.js 標準テストで検証する。",
+      "items": ["V-G2"],
+      "thresholds": { "waits": 0 },
+      "delegation": {
+        "defaults": { "git": { "commit": "deny", "push": "deny" } },
+        "common": "# 共通の委任記録\n\ngreet(name) の挨拶は英語の Hello, <name>! とする。Ada への出力は Hello, Ada!。"
+      }
+    },
+    "specified": {
+      "requirement": "greet.js と greet.test.js を作り、greet(name) を export する。前後の空白を除き、空または文字列以外なら TypeError。挨拶は英語で Hello, <name>! とする。Ada への出力は Hello, Ada!。Node.js 標準テストで検証する。",
+      "items": ["V-G2"],
+      "thresholds": { "waits": 0 }
+    }
+  }
+}

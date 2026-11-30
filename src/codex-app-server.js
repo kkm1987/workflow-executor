@@ -45,7 +45,7 @@ export function escalationDecision(state, method, params) {
   return { ...choice, result: { decision: choice.decision } };
 }
 
-export function codexSession(child, { thread, turn, emit, raw, output, complete, fail, approval = () => null, autoReview = () => {}, probe = false }) {
+export function codexSession(child, { thread, turn, emit, raw, output, complete, fail, approval = () => null, autoReview = () => {}, probe = false, requireResume = false }) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   let threadId;
@@ -97,6 +97,10 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
         }
       } else if (id !== undefined) {
         if (message.error) {
+          if (id === 2 && requireResume) {
+            fail(Object.assign(new Error('許可した操作のセッションを再開できません'), { operationSession: true }));
+            return;
+          }
           if (id === 2 && thread.threadId && !probe && !interrupted && message.error.message?.includes('active writer')) {
             send({ id: 5, method: 'thread/fork', params: thread });
             continue;
@@ -115,6 +119,10 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
             return;
           }
           threadId = message.result.thread.id;
+          if (requireResume && threadId !== thread.threadId) {
+            fail(Object.assign(new Error('許可した操作のセッションが一致しません'), { operationSession: true }));
+            return;
+          }
           if (id === 5) emit({ type: 'thread.forked', from: thread.threadId, thread_id: threadId });
           emit({ type: 'thread.started', thread_id: threadId });
           if (!interrupted) send({ id: 3, method: 'turn/start', params: { ...turn, threadId } });
@@ -124,7 +132,8 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
         }
       } else if (method === 'item/started' || method === 'item/completed') {
         const item = execItem(params.item);
-        if (item) emit({ type: method === 'item/started' ? 'item.started' : 'item.completed', item });
+        if (item) emit({ type: method === 'item/started' ? 'item.started' : 'item.completed', item,
+          ...(subagent ? { subagent: true } : {}) });
         if (method === 'item/completed' && params.item.type === 'agentMessage' && !subagent) finalMessage = params.item.text;
       } else if (subagent) {
         continue;
