@@ -1,5 +1,6 @@
 import { capture } from './commands.js';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { effectiveGate, operationPolicy, readGitDelegation } from './delegation.js';
 import { commandGrantHash, readTargetScript, resolveScript } from './escalation.js';
 import { envelopeContext, inEnvelopeScope, normalizeEnvelopePath } from './envelopes.js';
@@ -10,7 +11,7 @@ const git = (target, args) => capture('git', args, target, 15_000, {
 });
 const splitPaths = text => text.split('\0').filter(Boolean);
 const bad = reason => ({ result: 'ng', reason });
-const urlHash = url => createHash('sha256').update(url).digest('hex');
+const hash = value => createHash('sha256').update(value).digest('hex');
 const quote = value => "'" + (process.platform === 'win32' ? value.replaceAll("'", "''") : value.replaceAll("'", "'\\''")) + "'";
 const refWord = value => /^[a-zA-Z0-9_.\/:-]+$/.test(value) ? value : quote(value);
 const gitPrefix = async target => (await git(target, ['rev-parse', '--show-prefix'])).replace(/\r?\n$/, '');
@@ -80,7 +81,7 @@ async function checkPush(target, item, operation, url) {
   if ([...files].some(file => !inEnvelopeScope(target, item, relativeGitPath(prefix, file)))) {
     return { ...bad('pushに範囲外のファイルが含まれます'), files: [...files] };
   }
-  return { command: 'git push --no-follow-tags ' + refWord(remote) + ' ' + refWord(commit + ':' + ref), before, urlHash: urlHash(url), commit, files: [...files] };
+  return { command: 'git push --no-follow-tags ' + refWord(remote) + ' ' + refWord(commit + ':' + ref), before, urlHash: hash(url), commit, files: [...files] };
 }
 
 async function checkCommit(target, item, operation) {
@@ -137,17 +138,34 @@ function pinStandingScripts(state, item) {
   }
 }
 
-export async function matchOperations(state, operations, log = () => {}) {
+function sameOperation(left, right) {
+  if (left.item !== right.item || left.class !== right.class) return false;
+  if (right.class === 'command') return left.command === right.command;
+  if (right.class === 'git-push') return left.commit?.toLowerCase() === right.commit.toLowerCase();
+  return left.message === right.message && isDeepStrictEqual(left.files, right.files);
+}
+
+export async function matchOperations(state, operations, log = () => {}, pendingPermits = []) {
   const items = approvedEnvelopes(state);
   const policy = await readGitDelegation(state.target, envelopeContext.get(state)?.folder, log);
   const usage = new Map();
   const matches = [];
-  for (const operation of operations) {
+  const carried = new Set();
+  for (const [position, operation] of operations.entries()) {
     const item = items.find(entry => entry.id === operation.item && entry.class === operation.class);
     const used = usage.get(operation.item) ?? { count: 0, costEur: 0, ...state.approval?.usage?.[operation.item] };
+    const index = pendingPermits[position]?.record ?? (used.operations ?? []).findLastIndex(record =>
+      record.result !== '事後確認済み' && sameOperation(record.operation ?? record, operation));
+    const previous = used.operations?.[index];
+    const last = previous?.permits?.at(-1);
+    const carry = last?.status === 'unused';
+    const key = operation.item + ':' + index;
     let match;
     if (!item) match = bad('承認済みの枠がありません');
-    else if (used.count >= item.quota.count) match = bad('回数の上限に達しています');
+    else if (carry && (carried.has(key) || (state.grants?.operations ?? []).some(permit =>
+      permit.record === index && permit.operation.item === operation.item && !pendingPermits.includes(permit)))) {
+      match = bad('元の消費に対応する許可がすでにあります');
+    } else if (used.count + (carry && previous.counted ? 0 : 1) > item.quota.count) match = bad('回数の上限に達しています');
     else {
       try {
         const resolved = await operationPolicy(state.target, item, policy);
@@ -157,15 +175,33 @@ export async function matchOperations(state, operations, log = () => {}) {
           if (item.id.startsWith('R') && item.class === 'command') pinStandingScripts(state, item);
           const detail = operation.class === 'git-push' ? await checkPush(state.target, item, operation, resolved.url)
             : operation.class === 'git-commit' ? await checkCommit(state.target, item, operation)
-              : checkCommand(state.target, item, operation, used);
-          match = { gate, policy: resolved.policy, result: 'ok', ...detail, target: item.target };
+              : checkCommand(state.target, item, operation, carry && previous.counted
+                ? { ...used, costEur: used.costEur - (previous.operation.costEur ?? 0) } : used);
+          const authorization = hash(JSON.stringify([state.target, item, state.approval?.conditions, gate, resolved.policy, detail]));
+          match = carry && detail.result !== 'ng' &&
+              (authorization !== previous.authorization || !sameOperation(previous.operation, operation) ||
+                (previous.operation.costEur ?? null) !== (operation.costEur ?? null))
+            ? bad('元の許可と操作・対象・方針・承認条件が一致しません')
+            : { gate, policy: resolved.policy, result: 'ok', ...detail, target: item.target, authorization };
         }
       } catch (error) {
         match = { result: 'unverifiable', reason: 'Gitまたは実パスを確認できません' + (error.code ? ' (' + error.code + ')' : '') };
       }
     }
-    if (match.result === 'ok') usage.set(operation.item, { count: used.count + 1, costEur: used.costEur + (operation.costEur ?? 0) });
-    const { urlHash, ...report } = match;
+    if (carry) {
+      match.carry = true;
+      match.record = index;
+      match.owner = previous.owner;
+      match.reviewer = previous.reviewer;
+      carried.add(key);
+    } else if (previous && (last ? last.status !== 'executed' : previous.review !== '許可・実行済み')) {
+      match.stop = last?.status === 'denied' || previous.review === '拒否'
+        ? last?.reason || '直近の審査で拒否されました' : '許可した操作の実行を確認できません';
+    }
+    if (match.result === 'ok' && !(carry && previous.counted)) {
+      usage.set(operation.item, { ...used, count: used.count + 1, costEur: used.costEur + (operation.costEur ?? 0) });
+    }
+    const { urlHash, authorization, record, ...report } = match;
     log('operation_matched', { operation, ...report });
     matches.push({ operation, ...match });
   }
@@ -173,14 +209,30 @@ export async function matchOperations(state, operations, log = () => {}) {
 }
 
 export function consumeOperation(state, permit, result = '許可済み') {
-  state.approval ??= { status: 'approved', items: [], pending: [], returned: [], nextId: 1 };
-  state.approval.usage ??= {};
-  const id = permit.operation.item;
-  const usage = state.approval.usage[id] ??= { count: 0, costEur: 0, operations: [] };
+  const usage = operationUsage(state, permit.operation.item);
+  const record = usage.operations[permit.record];
+  if (record?.counted) return;
   usage.count++;
   usage.costEur += permit.operation.costEur ?? 0;
-  usage.operations.push({ at: new Date().toISOString(), ...permit.operation, command: permit.command,
-    attempt: state.attempts, sessionId: permit.sessionId ?? null, result });
+  if (record) {
+    record.counted = true;
+    record.result = result;
+  } else {
+    usage.operations.push({ at: new Date().toISOString(), ...permit.operation, command: permit.command,
+      attempt: state.attempts, sessionId: permit.sessionId ?? null, result });
+  }
+}
+
+function operationUsage(state, id) {
+  state.approval ??= { status: 'approved', items: [], pending: [], returned: [], nextId: 1 };
+  state.approval.usage ??= {};
+  const usage = state.approval.usage[id] ??= { count: 0, costEur: 0, operations: [] };
+  usage.operations ??= [];
+  return usage;
+}
+
+export function operationIssuance(state, permit) {
+  return state.approval?.usage?.[permit.operation.item]?.operations?.[permit.record]?.permits?.at(-1);
 }
 
 export function permitText(permit) {
@@ -191,12 +243,29 @@ export function permitText(permit) {
 }
 
 export function issueOperationPermits(state, matches, reviewer, owner) {
+  if (state.grants?.operations?.length) throw new Error('発行済みの操作許可があります');
+  const carried = new Set();
+  for (const match of matches.filter(match => match.carry)) {
+    const issuance = operationIssuance(state, match);
+    if (issuance?.status !== 'unused' || carried.has(issuance)) throw new Error('未使用の操作許可を引き継げません');
+    carried.add(issuance);
+  }
   state.grants ??= {};
-  const permits = matches.map(match => ({ ...match, owner, forAttempt: state.attempts + 1,
+  const permits = matches.map(({ stop, ...match }) => ({ ...match, owner: match.carry ? match.owner : owner, reviewer, forAttempt: state.attempts + 1,
     sessionId: state.session?.sessionId ?? null,
     reviewRequired: match.operation.class === 'command' && reviewer === 'executor' }));
   state.grants.operations = permits;
   for (const permit of permits) {
+    const usage = operationUsage(state, permit.operation.item);
+    if (!permit.carry) {
+      permit.record = usage.operations.length;
+      usage.operations.push({ at: new Date().toISOString(), ...permit.operation, operation: permit.operation,
+        command: permit.command, attempt: state.attempts, sessionId: permit.sessionId, owner: permit.owner, reviewer,
+        authorization: permit.authorization, counted: false, permits: [] });
+    }
+    const history = usage.operations[permit.record].permits;
+    if (permit.carry) history.at(-1).retiredAt = new Date().toISOString();
+    history.push({ forAttempt: permit.forAttempt, sessionId: permit.sessionId, status: 'unused' });
     if (permit.reviewRequired) continue;
     const commands = [permit.prepareCommand, permit.command].filter(Boolean);
     permit.addedCommands = commands.filter(command => !(state.grants.commands ?? []).includes(command));
@@ -221,7 +290,7 @@ export function activeOperationPermits(state) {
 }
 
 export function operationApprovalView(matches) {
-  return matches.map(({ urlHash, scriptHash, ...match }) => match);
+  return matches.map(({ urlHash, scriptHash, authorization, record, ...match }) => match);
 }
 
 export function envelopeUsage(state, includeOperations = false) {
@@ -229,9 +298,11 @@ export function envelopeUsage(state, includeOperations = false) {
     ...(envelopeContext.get(state)?.standing ?? [])].filter(item => item.class);
   return items.filter((item, index) => items.findIndex(other => other.id === item.id) === index).map(({ id, class: kind, quota }) => {
     const used = state.approval?.usage?.[id];
+    const last = used?.operations?.at(-1)?.permits?.at(-1);
     return { id, class: kind, quota, count: used?.count ?? 0, declaredCostEur: used?.costEur ?? 0,
       remainingCount: Math.max(0, quota.count - (used?.count ?? 0)),
       ...(quota.costEur == null ? {} : { remainingDeclaredCostEur: Math.max(0, quota.costEur - (used?.costEur ?? 0)) }),
+      ...(last ? { lastPermitStatus: last.status } : {}),
       ...(includeOperations ? { operations: used?.operations ?? [] } : {}) };
   });
 }
@@ -261,7 +332,7 @@ export async function captureGitState(state, items, log) {
     try {
       const { url } = await operationPolicy(target, item, policy);
       if (!url) throw new Error('push URLが1件に定まりません');
-      return { ...destination, urlHash: urlHash(url), head: await remoteHead(target, url, destination.branch) };
+      return { ...destination, urlHash: hash(url), head: await remoteHead(target, url, destination.branch) };
     } catch { return { ...destination, error: 'リモートの先頭を確認できません' }; }
   }));
   return { head, ...(headError ? { headError: 'HEADを確認できません' } : {}), remotes, commitPolicy: policy.commit };

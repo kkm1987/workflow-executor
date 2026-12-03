@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { openSync, closeSync, readFileSync, writeFileSync, writeSync, mkdirSync, appendFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { root, dataRoot, directory, save, saveActivity, event, advance, answer, grant, validateGrantPaths, validateResult, resolveInquiry, prompt,
@@ -21,7 +21,7 @@ import { reviewCommand, codexReview, answerReviewPrompt, planItems } from './esc
 import { gitPolicyInput, operationPolicy, readGitDelegation, readPathDelegation, standingEnvelopes } from './delegation.js';
 import { envelopeContext } from './envelopes.js';
 import { activeOperationPermits, auditGitState, captureGitState, clearOperationPermits, consumeOperation, gitEnvelopes,
-  issueOperationPermits, matchOperations, operationApprovalView, permitText } from './operations.js';
+  issueOperationPermits, matchOperations, operationApprovalView, operationIssuance, permitText } from './operations.js';
 import { canonicalDirectory, containsDirectory } from './locking.js';
 
 export const schemaPath = state => join(root, 'src', state.stage === 'prereview' ? 'prereview.schema.json' : 'result.schema.json');
@@ -128,6 +128,19 @@ function reviewer(state, dir, command, prefix, signal, { escalationReview: setti
   };
 }
 
+function startPermittedAttempt(state, sessionId, base) {
+  const permits = activeOperationPermits(state);
+  for (const permit of permits) {
+    const issuance = operationIssuance(state, permit);
+    if (issuance?.status === 'unused') {
+      issuance.status = 'unknown';
+      issuance.startedAt = new Date().toISOString();
+      issuance.sessionId = sessionId ?? issuance.sessionId;
+    }
+  }
+  if (permits.length) save(state, base);
+}
+
 async function invokeAgent(state, dir, command, prefix, config, base) {
   const value = attemptAssignment(state);
   command ??= value.cli === 'codex' ? state.executables?.codex ?? resolveCodex() : state.executables?.claude ?? 'claude';
@@ -153,15 +166,37 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
     if (!evidence) { evidence = { attempt: state.attempts, stage: state.stage }; state.evidence.push(evidence); }
     evidence.escalations = escalations;
   };
+  const recordPermit = (commands, cwd, status, evidence) => {
+    if (cwd && relative(state.target, cwd) !== '') return;
+    const permits = activeOperationPermits(state).filter(permit => commands.some(command => observedCommand(command, permit.command)));
+    let updated = false;
+    for (const permit of permits) {
+      const issuance = operationIssuance(state, permit);
+      if (!issuance?.startedAt || (status === 'unknown' && issuance.status !== 'denied')) continue;
+      if (status === 'executed' && permits.length !== 1) continue;
+      if (status === 'executed' && issuance.status === 'denied') {
+        issuance.execution = evidence.execution;
+        updated = true;
+        continue;
+      }
+      delete issuance.reason;
+      Object.assign(issuance, { status, ...evidence });
+      updated = true;
+    }
+    if (updated) save(state, base);
+  };
   const receive = eventStream(entry => {
     const latest = activity(entry, value.cli, new Date().toISOString(), tools);
     if (latest) state.activity = latest;
     if (entry.type === 'thread.started') metadata.sessionId = entry.thread_id;
     if (entry.type === 'thread.forked') metadata.forkedFrom = entry.from;
-    if (!entry.subagent && entry.type === 'item.completed' && entry.item?.type === 'command_execution' &&
-        entry.item.exit_code !== null) {
+    if (entry.item?.type === 'command_execution' &&
+        ((entry.type === 'item.started' && entry.item.process_id != null) ||
+          (entry.type === 'item.completed' && entry.item.exit_code != null && entry.item.status !== 'declined'))) {
+      recordPermit([entry.item.command, entry.item.action_command], entry.item.cwd, 'executed',
+        { execution: { type: entry.type, itemId: entry.item.id, subagent: Boolean(entry.subagent) } });
       const permit = activeOperationPermits(state).find(permit => observedCommand(entry.item.command, permit.command));
-      if (permit) (metadata.operationRuns ??= []).push(permit.command);
+      if (permit && entry.type === 'item.completed' && !entry.subagent) (metadata.operationRuns ??= []).push(permit.command);
     }
     if (entry.type === 'turn.failed' || entry.type === 'error') failure ??= new Error(JSON.stringify(entry));
     if (value.cli === 'claude' && entry.type === 'result') finalOutput = entry;
@@ -179,6 +214,7 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
     if (value.cli === 'codex') rpc = openSync(join(dir, 'codex-rpc.jsonl'), 'w');
     await new Promise((resolve, reject) => {
       const args = value.cli === 'codex' ? codexArgs(state, config, base) : claudeArgs(state, sessionId);
+      if (value.cli === 'claude') startPermittedAttempt(state, sessionId, base);
       const child = spawnCommand(command, [...prefix, ...args], {
         cwd: state.target, stdio: ['pipe', 'pipe', stderr], windowsHide: true, env,
       });
@@ -210,6 +246,7 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
       if (value.cli === 'codex') session = codexSession(child, {
         thread: codexThread(state, config),
         requireResume: activeOperationPermits(state).some(permit => permit.sessionId),
+        beforeTurn: threadId => startPermittedAttempt(state, threadId, base),
         approval: (method, params) => {
           const choice = isAutoReview ? rejectApproval(method) : escalationDecision(state, method, params);
           if (!choice) return null;
@@ -231,6 +268,10 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
             Object.assign(entry, { decidedAt: new Date().toISOString(), decision: final.decision, basis: final.basis, layer: final.layer, ...(final.review ? { review: final.review } : {}) });
             addEscalation(entry);
             recordEscalation('escalation_decided', entry);
+            if (final.decision === 'decline') {
+              recordPermit([entry.command, entry.commandActions.length === 1 ? entry.commandActions[0].command : null], entry.cwd,
+                'denied', { reason: entry.basis, decisionAt: entry.decidedAt });
+            }
             return final === choice ? choice.result : { decision: final.decision };
           };
           if (!choice.reviewRequest) return decided(choice);
@@ -246,14 +287,10 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
             reason: action?.reason ?? null, cwd: action?.cwd ?? null,
             decision: review.status === 'approved' ? 'accept' : 'decline', basis: review.rationale ?? null,
             layer: 'autoReview', reviewId: reviewId ?? null, review, decisionSource: decisionSource ?? null };
-          for (const permit of activeOperationPermits(state)) {
-            if (!observedCommand(entry.command, permit.command)) continue;
-            const usage = state.approval?.usage?.[permit.operation.item]?.operations ?? [];
-            const used = usage.findLast(used => used.command === permit.command && used.attempt === permit.forAttempt - 1);
-            if (used) used.review = entry.decision === 'accept' ? '自動レビューで許可' : '拒否';
-          }
           addEscalation(entry);
           recordEscalation('escalation_decided', entry);
+          recordPermit([entry.command], entry.cwd, entry.decision === 'accept' ? 'unknown' : 'denied',
+            { reason: entry.basis, decisionAt: entry.decidedAt, reviewId: entry.reviewId });
         },
         turn: { input: [{ type: 'text', text: input }], outputSchema: JSON.parse(readFileSync(schemaPath(state), 'utf8')),
           ...(value.effort ? { effort: value.effort } : {}) },
@@ -435,6 +472,15 @@ function defaultReview(state) {
   };
 }
 
+function stopOperationResume(state, matches, reason) {
+  clearOperationPermits(state);
+  delete state.session;
+  state.status = 'waiting';
+  state.questionKind = 'operation-session';
+  state.question = reason;
+  state.permission = { match: operationApprovalView(matches) };
+}
+
 async function executeStep(state, runner, base, limits, validate, check, checked,
   { review = defaultReview(state), validateTasks = taskGate, describeGit = gitPolicyInput, retryFailures = true } = {}) {
   const inquiry = Boolean(state.answers.at(-1)?.inquiry);
@@ -448,6 +494,13 @@ async function executeStep(state, runner, base, limits, validate, check, checked
   catch (error) {
     state.status = 'failed'; state.error = error.message;
     event(state, 'failed', error.message, base); save(state, base); return state;
+  }
+  const permits = state.grants?.operations ?? [];
+  const pending = permits.length > 0 && permits.every(permit => operationIssuance(state, permit)?.status === 'unused');
+  if (permits.length && (!pending || state.stage !== 'execute' || inquiry)) {
+    stopOperationResume(state, permits.map(({ operation }) => ({ operation })), '開始済みの試行または旧形式の操作許可です。実行結果を確認してください。');
+    save(state, base);
+    return state;
   }
   const normal = assignment(state, config);
   const fallback = fallbackAssignment(state, config);
@@ -477,7 +530,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
   if (!selection.selected) {
     state.status = 'limited';
     state.error = `${selection.reason}${rateLimitsFailures(selection) ? `（${rateLimitsFailures(selection)}）` : ''}。別モデルへの変更、またはリセット待ち後にretryしてください`;
-    delete state.session;
+    if (!pending) delete state.session;
     event(state, 'limited', { ...value, rateLimits: beforeLimits }, base);
     save(state, base);
     return state;
@@ -489,15 +542,27 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     checked.add(checkKey);
   }
   state.inputAt = new Date().toISOString();
-  if (state.grants?.operations?.some(permit => permit.sessionId) && !resumeSession(state)) {
-    clearOperationPermits(state);
-    state.status = 'waiting';
-    state.question = '許可した操作のセッションを再開できません。続行方法を確認してください。';
-    state.questionKind = 'operation-session';
-    delete state.session;
-    delete state.attemptAssignment;
-    save(state, base);
-    return state;
+  if (pending) {
+    const matches = await matchOperations(state, permits.map(permit => permit.operation),
+      (type, detail) => event(state, type, detail, base), permits);
+    if (matches.some(match => match.result !== 'ok' || !match.carry || match.stop) ||
+        permits.some(permit => permit.reviewer !== config.executeApprovalReviewer)) {
+      stopOperationResume(state, matches, '未開始の操作を再照合できません。照合結果と昇格の判断者を確認してください。');
+      delete state.attemptAssignment;
+      save(state, base);
+      return state;
+    }
+    const sessionId = resumeSession(state)?.sessionId ?? null;
+    if (permits.some(permit => permit.sessionId !== sessionId)) {
+      delete state.session;
+      clearOperationPermits(state);
+      issueOperationPermits(state, matches, config.executeApprovalReviewer, false);
+    } else {
+      for (const permit of permits) {
+        permit.forAttempt = state.attempts + 1;
+        operationIssuance(state, permit).forAttempt = permit.forAttempt;
+      }
+    }
   }
   if (!resumeSession(state)) delete state.session;
   const resumed = Boolean(resumeSession(state));
@@ -544,7 +609,13 @@ async function executeStep(state, runner, base, limits, validate, check, checked
       writeFileSync(join(dir, 'before.json'), JSON.stringify({ git: gitBefore }, null, 2));
     }
     let runnerError;
-    try { result = await (runner === runCodex ? runner(state, dir, undefined, [], config, base) : runner(state, dir)); }
+    try {
+      if (runner === runCodex) result = await runner(state, dir, undefined, [], config, base);
+      else {
+        startPermittedAttempt(state, state.session?.sessionId, base);
+        result = await runner(state, dir);
+      }
+    }
     catch (error) { runnerError = error; }
     if (gitBefore) {
       const gitAfter = await captureGitState(state, gitItems, log);
@@ -613,18 +684,20 @@ async function executeStep(state, runner, base, limits, validate, check, checked
   } catch (error) {
     const message = error?.message ?? String(error);
     state.status = error?.limited || limitError(message) ? 'limited' : 'failed';
-    if (error?.operationSession) {
-      state.status = 'waiting';
-      state.question = message + '。続行方法を確認してください。';
-      state.questionKind = 'operation-session';
+    const currentPermits = state.grants?.operations ?? [];
+    if (error?.operationSession && currentPermits.length &&
+        currentPermits.every(permit => operationIssuance(state, permit)?.status === 'unused')) {
+      state.status = 'ready';
       delete state.session;
+    } else if (currentPermits.some(permit => ['unknown', 'denied'].includes(operationIssuance(state, permit)?.status))) {
+      stopOperationResume(state, currentPermits.map(({ operation }) => ({ operation })), message + '。許可した操作の実行を確認してください。');
     } else if (inquiry && state.status !== 'limited') {
       resolveInquiry(state, { outcome: 'error', summary: message });
       try { Object.assign(metric, JSON.parse(readFileSync(join(dir, 'invocation.json'), 'utf8'))); } catch {}
       if (metric.sessionId) state.session = { stage: metric.stage, ...value, sessionId: metric.sessionId, externalEvidence: metric.externalEvidence };
     } else {
       state.error = message;
-      delete state.session;
+      if (!currentPermits.length || !currentPermits.every(permit => operationIssuance(state, permit)?.status === 'unused')) delete state.session;
       failure = { message, kind: error?.kind ?? 'process' };
     }
     metric.outcome = 'error';
@@ -653,7 +726,8 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     writeFileSync(join(dir, 'metrics.json'), JSON.stringify(metric, null, 2));
     writeFileSync(join(directory(state.id, base), 'performance.json'), JSON.stringify(performanceReport(state), null, 2));
     delete state.attemptAssignment;
-    if (state.grants?.operations?.some(permit => permit.forAttempt <= state.attempts)) clearOperationPermits(state);
+    if (state.grants?.operations?.some(permit => permit.forAttempt <= state.attempts &&
+      operationIssuance(state, permit)?.status !== 'unused')) clearOperationPermits(state);
     save(state, base);
   }
   const kind = state.failureStreak?.entries.at(-1)?.kind;
@@ -668,48 +742,34 @@ async function executeStep(state, runner, base, limits, validate, check, checked
 }
 
 export function observedCommand(value, command) {
+  if (typeof value !== 'string') return false;
   if (value === command) return true;
-  if (!value?.startsWith('[')) return false;
+  if (!value.startsWith('[')) return false;
   try {
     const argv = JSON.parse(value);
     return argv.join(' ') === command || (['-c', '-command'].includes(argv.at(-2)?.toLowerCase()) && argv.at(-1) === command);
   } catch { return false; }
 }
 
-function previousOperationStop(state, matches) {
-  const sessionId = state.session?.sessionId;
-  if (!sessionId || readConfig().executeApprovalReviewer !== 'auto-review') return null;
-  for (const match of matches) {
-    const operation = match.operation;
-    const usage = state.approval?.usage?.[operation.item]?.operations ?? [];
-    const previous = usage.findLast(entry => entry.sessionId === sessionId && entry.class === operation.class &&
-      (operation.class === 'command' ? entry.command === operation.command :
-        operation.class === 'git-push' ? entry.commit === operation.commit :
-          entry.message === operation.message && JSON.stringify(entry.files) === JSON.stringify(operation.files)));
-    if (!previous) continue;
-    const attempts = (state.metrics ?? []).filter(metric => metric.sessionId === sessionId && metric.attempt > previous.attempt);
-    const decision = attempts.flatMap(metric => metric.escalations ?? []).findLast(entry =>
-      entry.layer === 'autoReview' && observedCommand(entry.command, previous.command));
-    if (decision?.decision !== 'accept' ||
-        !attempts.some(metric => metric.attempt >= decision.attempt && (metric.operationRuns ?? []).includes(previous.command))) {
-      previous.review = decision?.decision === 'decline' ? '拒否' : '実行未確認';
-      return decision?.basis || '直近の自動レビューの許可と実行を確認できません';
-    }
-    previous.review = '許可・実行済み';
-  }
-  return null;
-}
-
 export async function settleOperationRequest(state, base = dataRoot, { owner = false } = {}) {
   if (state.status !== 'waiting' || !state.permission?.operations?.length) throw new Error('操作の回答待ちではありません');
+  const permission = state.permission;
   if (owner) await loadStanding(state, base, envelopeContext.get(state)?.folder);
   const log = (type, detail) => event(state, type, detail, base);
-  const matches = await matchOperations(state, state.permission.operations, log);
+  const reviewer = readConfig().executeApprovalReviewer;
+  const matches = await matchOperations(state, permission.operations, log);
+  if (state.status !== 'waiting' || state.permission !== permission || state.grants?.operations?.length) return false;
+  for (const match of matches) {
+    if (match.carry && match.reviewer !== reviewer) {
+      match.result = 'ng';
+      match.reason = '昇格の判断者が元の許可と一致しません';
+    }
+  }
   state.permission.match = operationApprovalView(matches);
-  const previousStop = !owner && previousOperationStop(state, matches);
+  const previousStop = !owner && matches.find(match => match.stop)?.stop;
   const invalid = matches.some(match => match.result !== 'ok');
   const unverifiable = matches.some(match => match.result === 'unverifiable');
-  if (!owner && !previousStop && invalid && !unverifiable) {
+  if (!owner && !previousStop && matches.some(match => match.result !== 'ok' && !match.carry) && !unverifiable) {
     const summary = '操作が承認枠に収まりません: ' + JSON.stringify(state.permission.match);
     delete state.permission;
     advance(state, { outcome: 'approval', returnTo: 'none', cause: '', question: '', summary, tasks: [],
@@ -718,14 +778,14 @@ export async function settleOperationRequest(state, base = dataRoot, { owner = f
     save(state, base);
     return false;
   }
-  if (invalid || previousStop || (!owner && matches.some(match => match.gate === 'each'))) {
+  if (invalid || previousStop || (!owner && matches.some(match => match.gate === 'each' && !match.carry))) {
     state.question = (previousStop ? '許可後に再要求されました。' + previousStop
       : invalid ? '操作を許可できません。照合結果を確認してください。' : '操作の具体値の個別承認が必要です。') +
       '\n' + JSON.stringify(state.permission.match);
     save(state, base);
     return false;
   }
-  const permits = issueOperationPermits(state, matches, readConfig().executeApprovalReviewer, owner);
+  const permits = issueOperationPermits(state, matches, reviewer, owner);
   log('operations_granted', { owner, operations: operationApprovalView(matches) });
   answer(state, '所有者の許可\n' + permits.map(permitText).join('\n') + '\n同じ文字列で実行し、昇格の判断に従ってください。', base, false, true);
   return true;

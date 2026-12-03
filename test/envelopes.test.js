@@ -3,12 +3,13 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { answer, create, root, summary, validateResult } from '../src/workflow.js';
+import { answer, create, directory, load, retry, root, save, summary, validateResult } from '../src/workflow.js';
 import { inEnvelopeScope, matchesEnvelopePath } from '../src/envelopes.js';
 import { effectiveGate, gitPolicyInput, operationPolicy, readGitDelegation, repositoryDelegation } from '../src/delegation.js';
-import { issueOperationPermits, matchOperations } from '../src/operations.js';
+import { activeOperationPermits, clearOperationPermits, issueOperationPermits, matchOperations } from '../src/operations.js';
 import { commandDecision, readTargetScript, reviewCommand } from '../src/escalation.js';
-import { inputFor, loadStanding, run, settleOperationRequest, step } from '../src/executor.js';
+import { inputFor, loadStanding, run, runAgent, settleOperationRequest, step } from '../src/executor.js';
+import { fakeCodex } from './fixtures/codex.js';
 
 const check = async () => ({ ok: true });
 const limits = async () => ({ limits: null, failure: null });
@@ -194,8 +195,12 @@ test('枠による許可は同じセッションに渡り、実行記録がな�
   assert.equal(state.status, 'waiting');
   assert.match(state.question, /実行を確認できません/);
   assert.equal(state.approval.usage.A1.count, 1);
-  assert.equal(summary(state, base, true).approvalUsage[0].operations[0].review, '実行未確認');
+  assert.equal(summary(state, base, true).approvalUsage[0].operations[0].permits[0].status, 'unknown');
   assert.ok(!state.grants.commands.includes(command));
+  assert.equal(await settleOperationRequest(state, base, { owner: true }), true);
+  assert.equal(state.approval.usage.A1.count, 2);
+  assert.equal(state.approval.usage.A1.operations.length, 2);
+  assert.equal(state.grants.operations[0].owner, true);
 });
 
 test('個別承認は再照合し、回答だけでは操作を許可しない', async t => {
@@ -216,13 +221,192 @@ test('個別承認は再照合し、回答だけでは操作を許可しない',
   assert.equal(state.approval.usage.A1.count, 1);
 });
 
+test('残量0の個別許可は未開始なら追加消費と再承認なしで引き継ぐ', async t => {
+  const { state, base, request, item, operation } = commandFixture(t, 'each');
+  item.quota = { count: 1, costEur: 1 };
+  operation.costEur = 1;
+  await step(state, async () => request, base, check, limits);
+  assert.equal(await settleOperationRequest(state, base, { owner: true }), true);
+  clearOperationPermits(state);
+  state.status = 'waiting';
+  state.permission = request.permission;
+  const results = await Promise.all([settleOperationRequest(state, base), settleOperationRequest(state, base)]);
+  assert.deepEqual(results.sort(), [false, true]);
+  assert.equal(state.approval.usage.A1.count, 1);
+  assert.equal(state.approval.usage.A1.costEur, 1);
+  assert.equal(state.approval.usage.A1.operations.length, 1);
+  assert.equal(state.approval.usage.A1.operations[0].permits.length, 2);
+  await step(state, async current => {
+    assert.equal(activeOperationPermits(current).length, 1);
+    assert.match(inputFor(current), /追加発行の残量が0でも条件を守って使えます/);
+    assert.match(inputFor(current), /"remainingCount":0/);
+    assert.match(inputFor(current), /所有者が明示的に許可しました/);
+    return result;
+  }, base, check, limits);
+  assert.equal(state.stage, 'review');
+});
+
+test('先行操作だけで試行を終えると後続操作は回答待ちになる', async t => {
+  const { state, base, item, target, request, operation } = commandFixture(t, 'plan');
+  const path = 'publish.js';
+  writeFileSync(join(target, 'run.js'), "import('node:fs').then(fs => fs.writeFileSync('ran.txt', 'done'));");
+  item.pinned['run.js'] = readTargetScript('run.js', target);
+  writeFileSync(join(target, path), "import('node:fs').then(fs => fs.writeFileSync('published.txt', 'done'));");
+  state.approval.items.push({ ...item, id: 'A2', quota: { count: 1 }, scripts: [path], pinned: { [path]: readTargetScript(path, target) } });
+  const publish = { ...operation, item: 'A2', command: 'node publish.js' };
+  await step(state, async () => ({ ...request, permission: { operations: [operation, publish] } }), base, check, limits);
+  await step(state, async current => {
+    assert.equal(activeOperationPermits(current).length, 2);
+    execFileSync(process.execPath, ['run.js'], { cwd: target });
+    return { ...request, permission: { operations: [publish] } };
+  }, base, check, limits);
+  assert.equal(state.status, 'waiting');
+  assert.equal(state.stage, 'execute');
+  assert.match(state.question, /実行を確認できません/);
+  assert.equal(state.approval.usage.A2.count, 1);
+  assert.equal(await settleOperationRequest(state, base, { owner: true }), false);
+  assert.equal(readFileSync(join(target, 'ran.txt'), 'utf8'), 'done');
+  assert.throws(() => readFileSync(join(target, 'published.txt')), { code: 'ENOENT' });
+});
+
+test('旧形式の消費・費用記録を維持して再発行を止める', async t => {
+  const { state, base, operation, request } = commandFixture(t, 'plan');
+  state.approval.usage = { A1: { count: 1, costEur: 1, operations: [{ ...operation, costEur: 1, result: '許可済み' }] } };
+  const recorded = structuredClone(state.approval.usage);
+  await step(state, async () => request, base, check, limits);
+  assert.equal(state.status, 'waiting');
+  assert.match(state.question, /実行を確認できません/);
+  assert.deepEqual(load(state.id, base).approval.usage, recorded);
+});
+
+for (const changed of ['スクリプト', '対象', '承認条件', '失効']) {
+  test(`未開始の許可を再照合する時に${changed}を確認する`, async t => {
+    const { state, base, request, item, target, dir } = commandFixture(t, 'plan');
+    await step(state, async () => request, base, check, limits);
+    if (changed === 'スクリプト') writeFileSync(join(target, 'run.js'), 'process.exit(1);');
+    if (changed === '対象') state.target = dir;
+    if (changed === '承認条件') item.stopWhen = ['所有者に確認する'];
+    if (changed === '失効') state.approval.returned.push(item);
+    clearOperationPermits(state);
+    state.status = 'waiting';
+    state.permission = request.permission;
+    assert.equal(await settleOperationRequest(state, base), false);
+    assert.equal(state.stage, 'execute');
+    assert.equal(state.status, 'waiting');
+    assert.equal(state.permission.match[0].carry, true);
+    assert.equal(state.permission.match[0].result, 'ng');
+    assert.equal(state.approval.usage.A1.count, 1);
+  });
+}
+
+for (const recovery of ['自動回復', '再起動', 'セッション不一致', '開始後の中断']) {
+  test(`利用枠で待機した許可の${recovery}`, async t => {
+    const { state, base, request, command, item } = commandFixture(t, 'plan');
+    item.quota.count = 1;
+    await step(state, async (_current, dir) => {
+      writeFileSync(join(dir, 'invocation.json'), JSON.stringify({ sessionId: 'original' }));
+      return request;
+    }, base, check, limits);
+    const now = 1_800_000_000_000;
+    let recover = false;
+    const readLimits = async () => recover ? limits() : { limits: { primary: { usedPercent: 100, resetsAt: now / 1000 + 1 } }, failure: null };
+    let runs = 0;
+    const runner = async current => {
+      runs++;
+      assert.equal(current.session?.sessionId, recovery === 'セッション不一致' ? undefined : 'original');
+      assert.equal(activeOperationPermits(current)[0].command, command);
+      assert.equal(load(current.id, base).approval.usage.A1.operations[0].permits.at(-1).status, 'unknown');
+      return { ...result, outcome: 'question', question: '試験終了' };
+    };
+    if (recovery === '自動回復') {
+      await run(state, runner, base, undefined, check, readLimits, undefined,
+        { waitLimits: true, now: () => now, wait: async () => {
+          const saved = load(state.id, base);
+          assert.equal(saved.session.sessionId, 'original');
+          assert.equal(saved.status, 'limited');
+          assert.equal(summary(saved, base).operationPermits[0].status, 'unused');
+          recover = true;
+        } });
+    } else {
+      await step(state, runner, base, check, readLimits);
+      assert.equal(state.status, 'limited');
+      const saved = load(state.id, base);
+      if (recovery === 'セッション不一致') saved.session.sessionId = 'different';
+      recover = true;
+      retry(saved, base);
+      if (recovery === '開始後の中断') {
+        let interrupted;
+        await step(saved, async () => {
+          runs++;
+          interrupted = load(saved.id, base);
+          assert.equal(interrupted.status, 'running');
+          throw new Error('プロセスが中断しました');
+        }, base, check, readLimits);
+        assert.equal(saved.status, 'waiting');
+        assert.match(saved.question, /実行を確認/);
+        retry(interrupted, base);
+        await step(interrupted, async () => { runs++; return result; }, base, check, readLimits);
+        assert.equal(interrupted.status, 'waiting');
+        assert.match(interrupted.question, /開始済み/);
+      } else {
+        await step(saved, runner, base, check, readLimits);
+      }
+    }
+    const usage = load(state.id, base).approval.usage.A1;
+    assert.equal(usage.count, 1);
+    assert.equal(usage.operations.length, 1);
+    assert.equal(usage.operations[0].permits.length, recovery === 'セッション不一致' ? 2 : 1);
+    assert.equal(runs, 1);
+  });
+}
+
+for (const [mode, expected] of [['着手後に終了イベントなし', 'executed'], ['着手後に失敗', 'executed'],
+  ['サブエージェントの開始通知なし', 'unknown'], ['拒否', 'denied']]) {
+  test(`試行を渡す前に開始を保存し、${mode}を記録する`, async t => {
+    const { state, base, dir, request, command, target, item: envelope } = commandFixture(t, 'plan');
+    if (mode === 'サブエージェントの開始通知なし') {
+      writeFileSync(join(target, 'run.js'), "import('node:fs').then(fs => fs.writeFileSync('ran.txt', 'done'));");
+      envelope.pinned['run.js'] = readTargetScript('run.js', target);
+    }
+    await step(state, async () => request, base, check, limits);
+    const attempt = join(dir, 'attempt');
+    const fake = join(dir, 'fake.cjs');
+    mkdirSync(attempt);
+    const item = { type: 'commandExecution', id: 'command', command, status: 'inProgress', processId: '42' };
+    const notification = mode === '拒否'
+      ? `notify('item/autoApprovalReview/completed', { threadId: 'fake', turnId: 'turn',
+        action: { command: ${JSON.stringify(command)} }, review: { status: 'denied', rationale: '停止条件' } });`
+      : mode === 'サブエージェントの開始通知なし' ? "require('node:child_process').execFileSync(process.execPath, ['run.js']);"
+      : `notify('item/started', { threadId: 'child', item: ${JSON.stringify(item)} });` +
+        (mode === '着手後に失敗' ? `notify('item/completed', { threadId: 'child', item: ${JSON.stringify({ ...item, status: 'failed', exitCode: 1 })} });` : '');
+    fakeCodex(fake, `
+      const saved = JSON.parse(fs.readFileSync(${JSON.stringify(join(directory(state.id, base), 'state.json'))}, 'utf8'));
+      if (saved.approval.usage.A1.operations[0].permits.at(-1).status !== 'unknown') process.exit(2);
+      ${notification}
+      finish({});
+    `);
+    state.attempts++;
+    await runAgent(state, attempt, process.execPath, [fake], undefined, base);
+    const usage = load(state.id, base).approval.usage.A1;
+    assert.equal(usage.count, 1);
+    assert.equal(usage.operations[0].permits.at(-1).status, expected);
+    if (mode === 'サブエージェントの開始通知なし') assert.equal(readFileSync(join(target, 'ran.txt'), 'utf8'), 'done');
+    clearOperationPermits(state);
+    state.status = 'waiting';
+    state.permission = request.permission;
+    assert.equal(await settleOperationRequest(state, base), expected === 'executed');
+    assert.equal(state.approval.usage.A1.count, expected === 'executed' ? 2 : 1);
+  });
+}
+
 test('実行器によるcommandの許可は照合だけでは第1層に入らない', async t => {
   const { state, target, operation, command } = commandFixture(t, 'plan');
   const matches = await matchOperations(state, [operation]);
   issueOperationPermits(state, matches, 'executor', false);
   state.attempts++;
   assert.equal(state.grants.commands, undefined);
-  assert.equal(state.approval.usage, undefined);
+  assert.equal(state.approval.usage.A1.count, 0);
+  assert.equal(state.approval.usage.A1.operations[0].counted, false);
   const choice = commandDecision(state, command, target);
   assert.equal(choice.decision, 'decline');
   assert.equal(choice.reviewRequest.permit.operation.item, 'A1');

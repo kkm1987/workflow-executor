@@ -12,7 +12,7 @@ import { publishStatus, requestPublish } from './publish.js';
 import { checkGrantAccess } from './preflight.js';
 import { commandGrantHash, inside, normalizeCommand, readTargetScript, resolveScript } from './escalation.js';
 import { envelopeContext, validEnvelope, validOperation } from './envelopes.js';
-import { activeOperationPermits, approvedEnvelopes, envelopeUsage, permitText } from './operations.js';
+import { activeOperationPermits, approvedEnvelopes, envelopeUsage, operationIssuance, permitText } from './operations.js';
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const dataRoot = join(root, 'data');
@@ -392,6 +392,10 @@ export function summary(state, base = dataRoot, detail = false, fullScripts = fa
   result.latestReport = result.history.findLast(entry => entry.report) ?? null;
   const usage = envelopeUsage(state, detail);
   if (usage.length) result.approvalUsage = usage;
+  if (state.grants?.operations?.length) result.operationPermits = state.grants.operations.map(permit => ({
+    item: permit.operation.item, command: permit.command, forAttempt: permit.forAttempt,
+    status: operationIssuance(state, permit)?.status ?? 'unknown',
+  }));
   if (usage.some(item => item.class.startsWith('git-'))) result.gitPolicy = envelopeContext.get(state)?.gitPolicy;
   if (state.gitAuditWarnings?.length) result.gitAuditWarnings = state.gitAuditWarnings;
   const deferred = deferredItems(state);
@@ -454,7 +458,7 @@ export function summary(state, base = dataRoot, detail = false, fullScripts = fa
 export function brief(view) {
   const keys = ['id', 'name', 'kind', 'change', 'status', 'statusLabel', 'stage', 'stageLabel',
     'completed', 'total', 'owner', 'nextAction', 'updatedAt', 'work', 'activity', 'activityLabel',
-    'question', 'inquiry', 'approval', 'approvalUsage', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'artifact', 'verification', 'closed'];
+    'question', 'inquiry', 'approval', 'approvalUsage', 'operationPermits', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'artifact', 'verification', 'closed'];
   const result = Object.fromEntries(keys.filter(key => Object.hasOwn(view, key)).map(key => [key, view[key]]));
   const truncate = value => typeof value === 'string' ? value.slice(0, 500)
     : Array.isArray(value) ? value.map(truncate)
@@ -485,7 +489,7 @@ export function runStop(state, base = dataRoot) {
     }
   } else if (status === 'failed' || status === 'blocked') reference = 'references/failures.md';
   else if (status === 'limited') reference = 'references/limits.md';
-  const keys = ['question', 'inquiry', 'approval', 'approvalUsage', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'verification'];
+  const keys = ['question', 'inquiry', 'approval', 'approvalUsage', 'operationPermits', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'verification'];
   const materials = Object.fromEntries(keys.filter(key => Object.hasOwn(view, key)).map(key => [key, view[key]]));
   if (status === 'limited' && state.selection) materials.selection = state.selection;
   if (status === 'completed' || state.closed?.reason === 'archived') {
@@ -836,7 +840,8 @@ export function retry(state, base = dataRoot) {
   state.status = 'ready';
   delete state.error;
   delete state.limitWait;
-  delete state.session;
+  const permits = state.grants?.operations ?? [];
+  if (!permits.length || !permits.every(permit => operationIssuance(state, permit)?.status === 'unused')) delete state.session;
   event(state, 'retry_requested', state.stage, base);
   save(state, base);
 }
@@ -890,8 +895,8 @@ export function executePermissions(state, config = readConfig()) {
     '通常の昇格が自動レビューで拒否された場合は、推測で回避せずoutcome=permissionを返す。questionに必要な理由と許可しない場合の影響、permission.commandsに完全なコマンド、permission.networkとpermission.pathsに必要な最小限の許可を書く。';
 }
 
-export const envelopeInstructions = 'git-pushとcommandの枠の操作は実行前にoutcome=permissionで要求し、許可された文字列どおりに実行する。git-commitは方針autoかつgate=planの承認枠なら自らcommitでき、個別承認の枠なら事前に要求する。' +
-  'permission.operationsにはitem（枠ID）とclass、およびcommitならfilesとmessage、pushなら完全なcommitハッシュ、commandなら全文と必要な申告費用costEurを書く。後続の操作も分かる分は一度に要求する。force push・タグの送信・履歴の書き換えは禁止。承認済みの項目で扱えない操作や保留中の操作はoutcome=approvalで返す。';
+export const envelopeInstructions = 'git-pushとcommandの枠の操作は実行直前にoutcome=permissionで要求し、許可された文字列どおりに実行する。git-commitは方針autoかつgate=planの承認枠なら自らcommitでき、個別承認の枠なら事前に要求する。' +
+  'permission.operationsにはitem（枠ID）とclass、およびcommitならfilesとmessage、pushなら完全なcommitハッシュ、commandなら全文と必要な申告費用costEurを書く。現在のタスクで前提を確認し、許可を受けた試行で実行できる操作だけを要求する。先行操作の成功確認や別タスクの完了を待つ操作は、その条件を確認してから要求する。force push・タグの送信・履歴の書き換えは禁止。承認済みの項目で扱えない操作や保留中の操作はoutcome=approvalで返す。';
 
 export function ownerPermissions(state) {
   const permits = activeOperationPermits(state);
@@ -908,6 +913,7 @@ export function ownerPermissions(state) {
   const input = { policy, envelopes, permissions: permits.map(permitText),
     ...(existing.length ? { '所有者が明示的に許可したコマンド': existing } : {}) };
   return '所有者の許可\n' +
+    'envelopesのremainingCountとremainingDeclaredCostEurは追加発行に使える残量です。permissionsは今回有効な発行済みの許可で、追加発行の残量が0でも条件を守って使えます。\n' +
     (envelopes.some(item => item.class.startsWith('git-')) ? 'ここに示すGitの方針と所有者の承認は、欄の範囲に限るcommit・pushの禁止規則の例外です。規則と衝突する場合はその理由を示して停止してください。\n' : '') +
     JSON.stringify(input);
 }

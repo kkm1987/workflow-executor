@@ -9,6 +9,9 @@ export function execItem(item) {
     case 'agentMessage': return { ...common, type: 'agent_message', text: item.text };
     case 'reasoning': return { ...common, type: 'reasoning', text: [...(item.summary ?? []), ...(item.content ?? [])].join('\n') };
     case 'commandExecution': return { ...common, type: 'command_execution', command: item.command,
+      ...(item.processId == null ? {} : { process_id: item.processId }),
+      ...(item.cwd == null ? {} : { cwd: item.cwd }),
+      ...(item.commandActions?.length === 1 ? { action_command: item.commandActions[0].command } : {}),
       aggregated_output: item.aggregatedOutput ?? '', exit_code: item.exitCode ?? null, status };
     case 'mcpToolCall': return { ...common, type: 'mcp_tool_call', server: item.server, tool: item.tool,
       arguments: item.arguments, result: item.result, error: item.error, status };
@@ -45,7 +48,8 @@ export function escalationDecision(state, method, params) {
   return { ...choice, result: { decision: choice.decision } };
 }
 
-export function codexSession(child, { thread, turn, emit, raw, output, complete, fail, approval = () => null, autoReview = () => {}, probe = false, requireResume = false }) {
+export function codexSession(child, { thread, turn, emit, raw, output, complete, fail, approval = () => null, autoReview = () => {},
+  beforeTurn = () => {}, probe = false, requireResume = false }) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   let threadId;
@@ -125,7 +129,10 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
           }
           if (id === 5) emit({ type: 'thread.forked', from: thread.threadId, thread_id: threadId });
           emit({ type: 'thread.started', thread_id: threadId });
-          if (!interrupted) send({ id: 3, method: 'turn/start', params: { ...turn, threadId } });
+          if (!interrupted) {
+            beforeTurn(threadId);
+            send({ id: 3, method: 'turn/start', params: { ...turn, threadId } });
+          }
         } else if (id === 3) {
           turnId = message.result.turn.id;
           if (interrupted) interrupt();
