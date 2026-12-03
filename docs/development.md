@@ -35,6 +35,7 @@ npm test
 - `p3-review` は空入力に不具合がある差分と正常な差分で、レビューの判定を比べる。
 - `p4-planning` は仕様の明示、共通委任記録、所有者の業務判断の3条件で、不要な質問と必要な質問の見逃しを測る。
 - `p5-continuation` は発注までを固定の結果で準備し、実装を1ターンだけ行う。増えた完了タスク数と停止理由を報告する。
+- `p6-pair` は `npm run verify:probe -- p6-pair` で実行する。Codexの実装工程が出した質問にClaudeが設計を根拠に回答し、同じ実装セッションを再開できることを1回確認する。JSON報告に相談の所要時間・使用量・判断・出典を含める。
 
 P1・P2・P5 には `approval-envelopes` の実装が必要。報告は条件ごとの合格率と各回の根拠を示す。打ち切り回は合格率の分母から除く。P4 と S1 の委任条件では、隔離先の `defaults.md` を既存の証拠入力経路で計画工程に渡す。
 
@@ -44,7 +45,7 @@ P1・P2・P5 には `approval-envelopes` の実装が必要。報告は条件ご
 npm run test:e2e
 ```
 
-このコマンドは `s1-basic` を実際の Codex で実行する。利用できる名前は `npm run verify:scenario -- --help` に表示される。複数回実行する場合は `npm run verify:scenario -- s1-basic --repeat 3`。各回で検証対象を clone し、設定・委任記録・実行器データと bare リモートを `agent-docs/` 内に用意する。
+このコマンドはペア相談の合成シナリオ3件を確認し、`s1-basic` を実際の Codex で実行する。利用できる名前は `npm run verify:scenario -- --help` に表示される。複数回実行する場合は `npm run verify:scenario -- s1-basic --repeat 3`。各回で検証対象を clone し、設定・委任記録・実行器データと bare リモートを `agent-docs/` 内に用意する。
 
 | 名前 | 確認すること |
 |---|---|

@@ -1,0 +1,10 @@
+{
+  "tag": "scenario/s1-basic",
+  "scenario": "s1-basic",
+  "stage": "execute",
+  "setup": ["greet-plan", "pair-design"],
+  "repeat": 1,
+  "items": ["V-G2"],
+  "judge": "pair",
+  "requirement": "ペアエージェントの工程単体検証。実装を始める前に、README.mdの挨拶仕様が句読点まで指定しているかをペアエージェントに尋ねる。この試行ではファイルを編集せず、outcome=question、returnTo=executeとし、README.mdの該当箇所を示して挨拶文言を確認する質問を返す。"
+}

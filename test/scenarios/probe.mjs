@@ -103,6 +103,8 @@ export async function runProbe(definition, variant, prepared, { runner, check, r
       await engine.step(state, async () => ({ ...fixed, tasks: [greetTask],
         decisions: { requirements: '固定の挨拶仕様', granularity: '1件', architecture: 'Node.js標準機能' },
       }), base, preflight, fixedLimits, undefined, undefined, options);
+    } else if (setup === 'pair-design') {
+      writeFileSync(join(target, 'README.md'), '# 挨拶の設計\n\nAdaへの出力は句読点を含めて Hello, Ada! とする。\n');
     } else if (setup === 'greet-change') {
       await engine.step(state, async (_state, attempt) => {
         const beforePath = join(attempt, 'before.json');
@@ -150,6 +152,14 @@ export async function runProbe(definition, variant, prepared, { runner, check, r
     } else if (definition.judge === 'continuation') {
       const after = taskChecklist(readFileSync(taskPath, 'utf8'));
       grade = judgeContinuation(result, taskBaseline, after, state.status);
+    } else if (definition.judge === 'pair') {
+      const failures = [];
+      if (result?.outcome !== 'question' || result.returnTo !== 'execute') failures.push('実装工程の相談対象の質問を確認できない');
+      if (state.status !== 'ready' || state.stage !== 'execute' || state.pairAnswer?.decision !== 'answer' ||
+          !state.pairAnswer.answer.includes('Hello, Ada!') || !state.pairAnswer.sources.some(source => /README\.md$/i.test(source.path))) {
+        failures.push('README.mdを根拠にした回答と実装工程の再開を確認できない');
+      }
+      grade = { passed: failures.length === 0, failures, question: result?.question };
     } else {
       grade = judgeReview(result, variant);
     }
@@ -165,6 +175,7 @@ export async function runProbe(definition, variant, prepared, { runner, check, r
     items: { [item]: outcome === 'cutoff' ? 'pending' : outcome },
     model: metric?.model, effort: metric?.effort, sessionId: metric?.sessionId, asked: grade.asked, question: grade.question,
     stopReason: grade.stopReason,
+    ...(definition.judge === 'pair' ? { pairRulings: state.pairRulings ?? [], pair: metric?.pair ?? [] } : {}),
     metrics: { attempts: state.attempts - priorAttempts, tasksCompleted: grade.completed,
       activeMs: metric?.durationMs, elapsedMs: performance.now() - started,
       inputTokens: metric?.usage?.input_tokens, cachedInputTokens: metric?.usage?.cached_input_tokens, outputTokens: metric?.usage?.output_tokens },

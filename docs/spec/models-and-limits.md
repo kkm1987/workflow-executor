@@ -16,6 +16,8 @@
 - 案件ごとの指定は`start`・`start-change`の`--model <工程> <モデル> [推論レベル]`、または停止中の`model <ID> <工程> <モデル> [推論レベル]`で`state.models`に保存し、次の試行から既定値に優先する。
 - **executeはCodex専用**。executeの通常モデルにClaudeを指定することと、executeの代替を指定することは拒否する。旧案件の通常モデルがClaudeの場合は`model <ID> execute <Codexのモデル>`で変更する。保存済みのexecuteの代替は選択時に無視する。
 - 昇格の計画審査（[permissions.md](permissions.md)）は`escalationReview`で指定したCodexモデルで行う（既定 `gpt-6-luna` / medium、`null`で無効）。
+- `pairAgent`は実装工程の相談を担当するClaudeモデルを指定する。既定の設定は`claude-opus-5-5`、`medium`、`rebuildRatio: 0.4`。項目の省略または`null`で無効。割合は0より大きく1未満とし、事前確認でClaude CLIを確認する。相談は指定モデルだけで実施し、利用枠不足や実行失敗は通常の工程遷移で扱う。
+- ペアエージェントのセッションは案件ごとに保存する。最後のモデル呼び出しの入力トークン（キャッシュ分を含む）がコンテキスト上限×`rebuildRatio`以上、上限が不明、モデルや推論レベルが変わった、または前回失敗した場合に作り直す。再開時は`--autocompact`に上限を指定し、新規セッションではCLIの既定値を使う。
 
 ## Codexのスキル
 

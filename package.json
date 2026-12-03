@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "node scripts/test.mjs",
-    "test:e2e": "node scripts/verify-scenario.mjs s1-basic",
+    "test:e2e": "node test/scenarios/s1-basic/pair.mjs && node scripts/verify-scenario.mjs s1-basic",
     "verify:replay": "node scripts/verify-replay.mjs",
     "verify:stats": "node scripts/verify-stats.mjs",
     "verify:probe": "node scripts/verify-scenario.mjs --probe",

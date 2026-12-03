@@ -62,6 +62,8 @@ node --input-type=module -e "import { repositoryDelegation } from './src/delegat
 
 通常の質問には状態・ログ・changeの成果物と委任記録を根拠に回答し、範囲外の項目だけを確認する。クライアントの発言に回答と確認の質問が混在するときは分け、曖昧なら扱いを確認する。説明は`status --detail`、状態、試行の`result.json`・元ログ、proposal・design・tasks・仕様差分を調べ、根拠ファイルを示す。確認の質問は回答に入れない。記録から実行エージェントの判断理由が分からないときだけ、ファイルにして`answer <ID> <ファイル> --inquiry`で転送し、run後の`inquiry.reply`を提示して元の回答を待つ。承認待ちには使わない。
 
+回答待ちに`pairNote`があれば、元の質問・報告と区別してペアエージェントの所見と出典を読む。所有者への確認や委任の要否は元の質問と委任記録から判断する。
+
 全回答をそろえてUTF-8ファイルにし、クライアントの回答を原文で含め、ルートの回答と合わせて`node src/cli.js answer <ID> <回答ファイル>`を一度実行する。executeの質問で`returnTo=prereview`の場合と連続replanの上限では実行前レビュー（自由記述ならplan）に戻る。実行器と工程側は`answer`・`approve`・`grant`を所有者の判断として扱う。由来はルートが案件の記録で管理する。
 
 ## 回答の昇格

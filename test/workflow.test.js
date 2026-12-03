@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { root, create, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, summarizeEvidence, summary, brief, list, dashboard } from '../src/workflow.js';
+import { root, create, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, pairPrompt, summarizeEvidence, summary, brief, list, dashboard } from '../src/workflow.js';
 import { step as nativeStep, run as nativeRun, codexArgs, codexThread, runCodex, inputFor, claudeArgs } from '../src/executor.js';
 import { fakeCodex } from './fixtures/codex.js';
 import { largeStageEvidence } from './fixtures/stage-evidence.js';
@@ -195,7 +195,11 @@ test('所有者の回答なしでreplanが2回続くと待機し、回答後に�
   const saved = load(state.id, base);
   assert.equal(saved.stage, 'execute');
   assert.equal(saved.status, 'waiting');
+  assert.equal(saved.questionKind, 'replan-limit');
   assert.equal(saved.replans, 2);
+  assert.equal(saved.replanTotal, 2);
+  assert.equal(saved.replanCompleted, 0);
+  assert.match(saved.question, /^所有者の回答を挟まずに再計画が2回続きました。/);
   assert.equal(saved.revisions, 3);
   assert.equal(saved.session, undefined);
   for (const text of [result.summary, '指示を加えて計画を見直す', '検証の省略や変更を回答する', 'close']) {
@@ -204,10 +208,14 @@ test('所有者の回答なしでreplanが2回続くと待機し、回答後に�
 
   answer(saved, '失敗の詳細は？', base, true);
   assert.equal(saved.replans, 2);
+  assert.equal(saved.replanTotal, 2);
+  assert.equal(saved.replanCompleted, 0);
   resolveInquiry(saved, { outcome: 'question', question: '全体実行の終了時に失敗しました' });
   answer(saved, '検証の上限を変更する', base);
   const answered = load(saved.id, base);
   assert.equal(answered.replans, undefined);
+  assert.equal(answered.replanTotal, undefined);
+  assert.equal(answered.replanCompleted, undefined);
   assert.equal(answered.stage, 'prereview');
   assert.equal(answered.answerStage, undefined);
   assert.equal(answered.session, undefined);
@@ -217,7 +225,47 @@ test('所有者の回答なしでreplanが2回続くと待機し、回答後に�
   assert.equal(saved.stage, 'prereview');
   assert.equal(saved.status, 'ready');
   assert.equal(saved.replans, 1);
+  assert.equal(saved.replanTotal, 1);
   assert.equal(saved.revisions, 3);
+});
+
+test('旧状態は完了済みタスクがあっても2回目のreplanで待機する', t => {
+  const { state, base } = fixture(t);
+  Object.assign(state, { kind: 'change', stage: 'execute', replans: 1,
+    tasks: [{ ...task, status: 'completed' }, { ...task, status: 'pending' }] });
+  save(state, base);
+  const previous = load(state.id, base);
+  advance(previous, { ...ok(), outcome: 'replan' });
+  assert.equal(previous.status, 'waiting');
+  assert.equal(previous.questionKind, 'replan-limit');
+  assert.equal(previous.replans, 2);
+  assert.equal(previous.replanTotal, 2);
+  assert.equal(previous.replanCompleted, 1);
+});
+
+test('タスクが完了するとreplanの連続を数え直し、通算5回で待機する', t => {
+  const { state } = fixture(t);
+  Object.assign(state, { kind: 'change', stage: 'execute' });
+  const result = { ...ok(), outcome: 'replan', summary: '次のタスクで検証が失敗' };
+  const next = { ...task, title: '次のタスク' };
+
+  for (let count = 1; count <= 5; count++) {
+    advance(state, result);
+    assert.equal(state.replans, 1);
+    assert.equal(state.replanTotal, count);
+    assert.equal(state.replanCompleted, count - 1);
+    if (count === 5) break;
+    assert.equal(state.status, 'ready');
+    assert.equal(state.stage, 'prereview');
+    advance(state, { ...prereviewResult(), tasks: [task, next] });
+    advance(state, ok());
+    advance(state, ok());
+  }
+  assert.equal(state.status, 'waiting');
+  assert.equal(state.stage, 'execute');
+  assert.equal(state.questionKind, 'replan-limit');
+  assert.match(state.question, /^所有者の回答を挟まずに再計画が通算5回に達しました。/);
+  assert.ok(state.question.includes(result.summary));
 });
 
 test('原因不明の検証の失敗は再試行でもerrorにしないよう指示する', t => {
@@ -1651,6 +1699,22 @@ test('20試行の大量の証拠があっても全工程の入力は要求と回
       assert.ok(length <= 20000, `${kind}/${stage}の入力は${length}字`);
     }
   }
+  const answers = Array.from({ length: 25 }, () => ({ answer: '回答'.repeat(2_000) }));
+  const pairRulings = Array.from({ length: 25 }, () => ({ answer: '判断'.repeat(2_000), rationale: '根拠'.repeat(2_000),
+    sources: [{ path: 'design.md', detail: '出典'.repeat(2_000) }] }));
+  const entry = state.evidence.at(-1);
+  const input = pairPrompt({ ...state, kind: 'change', change: 'sample', attempts: entry.attempt, answers, pairRulings }, { summary: '報告'.repeat(2_000) });
+  const context = JSON.parse(input.split('\n').at(-1));
+  assert.equal(context.answers.length, 20);
+  assert.equal(context.answers[0].number, 6);
+  assert.equal(context.answers.at(-1).answer.length, 1_000);
+  assert.equal(context.pairRulings.length, 20);
+  assert.equal(context.pairRulings[0].rationale.length, 1_000);
+  assert.equal(context.pairRulings[0].sources[0].detail.length, 1_000);
+  assert.equal(context.result.summary.length, 1_000);
+  assert.equal(context.changedFiles.files.length, 100);
+  assert.equal(context.evidence.length, 1);
+  assert.ok(input.length < 100_000);
 });
 
 test('実装が途中で失敗しても変更前後の記録と元のエラーを保持する', async t => {

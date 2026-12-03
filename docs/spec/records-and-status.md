@@ -13,6 +13,7 @@
 | `data/<ID>/attempt-XXXX/invocation.json` | 担当・対象・最終活動・昇格の詳細 |
 | `attempt-XXXX/result.json` | 工程報告 |
 | `attempt-XXXX/metrics.json` | 成否・エラーと計測 |
+| `attempt-XXXX/pair-1.prompt.txt`・`pair-1.jsonl` | 実装工程のペア相談の入力とClaudeログ |
 | `attempt-XXXX/codex.jsonl` | Codexの通知（従来のexec形式へ変換） |
 | `attempt-XXXX/codex-rpc.jsonl` | app-serverとのRPC送受信の全行（方向付き） |
 | `attempt-XXXX/response.json` | Codexの最後のagentMessage |
@@ -31,6 +32,7 @@
 - `status`（ID省略）は保存済みワークフローの一覧。終了した案件は除外し、`--all`で全件。
 - `status <ID>`は状態・必要な対応・現在の試行（対象タスク・担当CLIとモデル）・最新活動と受信時刻・直近の工程報告の短い要約を返す。
 - `status <ID> --detail`は試行別履歴・回答（`answers`）・外部証拠・昇格履歴などの詳細を返す。
+- 相談は`pair_consulted`イベントに試行番号・きっかけ・判断・所見・出典・再開／作り直し・使用量・所要時間を記録する。`status <ID> --detail`では`pairRulings`と`pairConsultations`、回答待ちでは元の`question`とルートへ回した際の`pairNote`を表示する。
 - `status`はダッシュボードも更新する。更新できないときは標準エラーに理由を表示し、保存済みの案件状態を標準出力に表示する。
 
 ### 活動と工程報告
@@ -48,6 +50,7 @@
 ## 性能の記録
 
 - 各試行の`metrics.json`に時間・成否・トークン・CLI・モデル・推論レベル・セッション・新規／再開・前後の利用枠と、登録証拠の識別子・有効性を保存する。`performance.json`に試行一覧と集計を保存する。
+- ペア相談の判断・使用量・所要時間・コンテキストの計測は同じ試行の`metrics.json`の`pair[]`に記録する。工程の`usage`は工程自身のトークンを集計する。
 - 未取得値は`null`、集計の`complete: false`は欠落を含むことを示す。計測導入前の試行を含む案件では`activeComplete: false`として稼働時間の合計も部分値と示す。
 - キャッシュ入力は入力の内訳であり加算しない。Claudeの入力は通常・キャッシュ読取・キャッシュ作成の合計とする。
 - 工程稼働時間と、質問・復旧待ちを含む開始から最終試行までの経過時間を分ける。

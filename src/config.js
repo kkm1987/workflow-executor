@@ -72,6 +72,13 @@ export function readConfig(path = new URL('../workflow.config.json', import.meta
     if (review.cli !== 'codex' || !review.model) throw new Error('escalationReviewにはCodexモデルが必要です');
     config.escalationReview = review;
   }
+  if (config.pairAgent != null) {
+    const pair = validateModel(config.pairAgent);
+    if (pair.cli !== 'claude') throw new Error('pairAgentにはClaudeモデルが必要です');
+    const { rebuildRatio = 0.4 } = config.pairAgent;
+    if (!Number.isFinite(rebuildRatio) || rebuildRatio <= 0 || rebuildRatio >= 1) throw new Error('pairAgentのrebuildRatioは0より大きく1未満です');
+    config.pairAgent = { ...pair, rebuildRatio };
+  }
   if (config.dashboardArtifact !== undefined) {
     const value = config.dashboardArtifact;
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('dashboardArtifactの指定が不正です');

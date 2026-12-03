@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { root, dataRoot, directory, save, saveActivity, event, advance, answer, grant, validateGrantPaths, validateResult, resolveInquiry, prompt,
   approvalIds, targetTask, attemptScope, sameScope, executePermissions, ownerPermissions, envelopeInstructions, prereviewEnvelopes,
-  prereviewChecks, executeChecks, escalationCounts, temporaryDirectory } from './workflow.js';
+  prereviewChecks, executeChecks, escalationCounts, temporaryDirectory, pairPrompt, pairAnswerInstruction, nextReplan,
+  advancePair, recordPair } from './workflow.js';
 import { snapshot, changedFiles } from './evidence.js';
 import { executorVersion } from './executor-version.js';
 import { preflight } from './preflight.js';
@@ -23,6 +24,7 @@ import { envelopeContext } from './envelopes.js';
 import { activeOperationPermits, auditGitState, captureGitState, clearOperationPermits, consumeOperation, gitEnvelopes,
   issueOperationPermits, matchOperations, operationApprovalView, operationIssuance, permitText } from './operations.js';
 import { canonicalDirectory, containsDirectory } from './locking.js';
+import { consultPair, pairArgs } from './pair.js';
 
 export const schemaPath = state => join(root, 'src', state.stage === 'prereview' ? 'prereview.schema.json' : 'result.schema.json');
 
@@ -51,6 +53,11 @@ export function resumeSession(state) {
 
 export function inputFor(state, config) {
   if (!resumeSession(state)) return prompt(state, state.status === 'running' ? Date.parse(state.inputAt) : Date.now(), config);
+  if (state.stage === 'execute' && state.pairAnswer) {
+    const { answer, rationale, sources } = state.pairAnswer;
+    return [pairAnswerInstruction, JSON.stringify({ answer, rationale, sources }), executePermissions(state, config),
+      envelopeInstructions, executeChecks, ownerPermissions(state)].join('\n');
+  }
   const last = state.answers.at(-1);
   if (last.inquiry) return '回答ではなく確認の質問である。作業を進めず、判断の理由をquestionに書いてoutcome=questionで返す。\n' +
     (state.stage === 'execute' ? 'returnTo=executeとする。\n' + ownerPermissions(state) + '\n' : '') + last.answer;
@@ -433,12 +440,12 @@ async function prepare(state, base, check) {
 }
 
 export async function step(state, runner = runCodex, base = dataRoot, check = preflight, limits = rateLimits, validate = validatePrereview, review,
-  { retryFailures = true, settleOperations = true } = {}) {
+  { retryFailures = true, settleOperations = true, pair } = {}) {
   if (state.status !== 'ready') throw new Error(`実行できない状態です: ${state.status}`);
   delete state.attemptAssignment;
   if (!await prepare(state, base, check)) return state;
   if (['prereview', 'execute'].includes(state.stage)) await loadStanding(state, base);
-  await executeStep(state, runner, base, limits, validate, check, new Set(state.stage === 'execute' ? ['execute:codex'] : []), { review, retryFailures });
+  await executeStep(state, runner, base, limits, validate, check, new Set(state.stage === 'execute' ? ['execute:codex'] : []), { review, retryFailures, pair });
   if (settleOperations && state.status === 'waiting' && state.permission?.operations?.length && !state.answers.at(-1)?.inquiry) {
     await settleOperationRequest(state, base);
   }
@@ -481,8 +488,48 @@ function stopOperationResume(state, matches, reason) {
   state.permission = { match: operationApprovalView(matches) };
 }
 
+export function shouldConsultPair(state, result, pairAnswered) {
+  if (state.stage !== 'execute' || state.answers.at(-1)?.inquiry) return false;
+  const task = state.tasks[targetTask(state)?.index];
+  if (!task) return false;
+  const evidence = state.evidence?.findLast(entry => entry.attempt === state.attempts);
+  if (result.outcome !== 'question' || evidence?.changedFiles?.length || evidence?.openspec?.changedFiles?.length) {
+    if (task.idlePairAnswers) task.idlePairAnswers = 0;
+  }
+  else if (pairAnswered) task.idlePairAnswers = (task.idlePairAnswers ?? 0) + 1;
+  if (task.idlePairAnswers >= 2 || task.pairAnswers >= 10) return false;
+  return result.outcome === 'question' && result.returnTo === 'execute' ||
+    result.outcome === 'replan' && !nextReplan(state).limited;
+}
+
+async function finishPair(state, result, session, metric, dir, base, { setting, consult = consultPair }) {
+  const { resumed, rebuilt } = pairArgs(state, setting);
+  const pending = { attempt: state.attempts, task: targetTask(state), result, session, startedAt: new Date().toISOString(),
+    metrics: { resumed, rebuilt, model: setting.model, effort: setting.effort }, metric: { ...metric } };
+  state.pairPending = pending;
+  save(state, base);
+  const controller = new AbortController();
+  const stop = () => controller.abort(Object.assign(new Error('ペアエージェントへの相談が中断されました。retryで保存した結果から続行してください'),
+    { kind: 'pair-interrupted' }));
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  try {
+    const { current, ruling, metrics } = await consult(state, setting, dir, pairPrompt(state, result), controller.signal);
+    controller.signal.throwIfAborted();
+    state.pair = current;
+    const entry = recordPair(state, pending, ruling, metrics, base);
+    metric.pair = [{ ...metrics, decision: entry.decision }];
+    advancePair(state, result, entry, session, base);
+    delete state.pairPending;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    if (controller.signal.aborted) pending.stoppedAt = new Date().toISOString();
+  }
+}
+
 async function executeStep(state, runner, base, limits, validate, check, checked,
-  { review = defaultReview(state), validateTasks = taskGate, describeGit = gitPolicyInput, retryFailures = true } = {}) {
+  { review = defaultReview(state), validateTasks = taskGate, describeGit = gitPolicyInput, retryFailures = true, pair } = {}) {
   const inquiry = Boolean(state.answers.at(-1)?.inquiry);
   if (['granularity', 'architecture'].includes(state.stage)) {
     event(state, 'stage_migrated', { from: state.stage, to: 'plan' }, base);
@@ -495,6 +542,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     state.status = 'failed'; state.error = error.message;
     event(state, 'failed', error.message, base); save(state, base); return state;
   }
+  pair ??= { setting: config.pairAgent };
   const permits = state.grants?.operations ?? [];
   const pending = permits.length > 0 && permits.every(permit => operationIssuance(state, permit)?.status === 'unused');
   if (permits.length && (!pending || state.stage !== 'execute' || inquiry)) {
@@ -638,8 +686,15 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     }
     if (runnerError) throw runnerError;
     if (heartbeatError) throw heartbeatError;
+    const pairAnswered = state.stage === 'execute' && Boolean(state.pairAnswer);
     writeFileSync(join(dir, 'result.json'), JSON.stringify(result, null, 2));
     try { Object.assign(metric, JSON.parse(readFileSync(join(dir, 'invocation.json'), 'utf8'))); } catch {}
+    let consult = false;
+    if (!inquiry && state.stage === 'execute') {
+      validateResult(result, state.stage, state);
+      if (pairAnswered) delete state.pairAnswer;
+      consult = shouldConsultPair(state, result, pairAnswered) && Boolean(pair.setting);
+    }
     if (!inquiry && state.stage === 'prereview') {
       validateResult(result, state.stage, state);
       const retained = (state.approval?.items ?? []).filter(item => result?.retainedApprovals?.includes(item.id));
@@ -661,7 +716,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
       if (files?.length) event(state, 'external_change', { attempt: state.attempts, files }, base);
     }
     if (result?.outcome === 'error' && limitError(result.summary)) {
-      if (!inquiry) validateResult(result, state.stage, state);
+      if (!inquiry && state.stage !== 'execute') validateResult(result, state.stage, state);
       const error = new Error(result.summary);
       error.limited = true;
       throw error;
@@ -670,20 +725,24 @@ async function executeStep(state, runner, base, limits, validate, check, checked
       const problems = validateTasks(state);
       if (problems.length) result = { ...result, outcome: 'revise', summary: `tasks.mdの確認に失敗しました:\n${problems.join('\n')}` };
     }
+    const session = metric.sessionId ? { stage: metric.stage, ...value, sessionId: metric.sessionId, externalEvidence: metric.externalEvidence } : null;
     if (inquiry) {
       if (state.stage === 'execute' && result?.outcome === 'question') validateResult(result, state.stage, state);
       resolveInquiry(state, result);
-    } else advance(state, result, { reviews: await reviewAnswers(state, result, dir, review), log: (type, detail) => event(state, type, detail, base), base });
+    } else if (consult) {
+      Object.assign(metric, tokenMetrics(dir, value.cli));
+      await finishPair(state, result, session, metric, dir, base, pair);
+    } else advance(state, result, { reviews: await reviewAnswers(state, result, dir, review), log, base });
     if (state.status === 'failed') {
       failure = Object.assign(new Error(result.summary), { kind: `reported-${result.cause}` });
     }
-    if (state.status !== 'waiting') delete state.session;
-    if (state.status === 'waiting' && (inquiry || !['partial', 'replan'].includes(result.outcome)) && metric.sessionId) state.session = { stage: metric.stage, ...value, sessionId: metric.sessionId, externalEvidence: metric.externalEvidence };
+    if (state.status !== 'waiting' && !state.pairAnswer) delete state.session;
+    if (state.status === 'waiting' && (inquiry || !['partial', 'replan'].includes(result.outcome)) && session) state.session = session;
     metric.outcome = result.outcome;
     event(state, state.status === 'completed' ? 'completed' : state.status === 'failed' ? 'failed' : 'finished', result, base);
   } catch (error) {
     const message = error?.message ?? String(error);
-    state.status = error?.limited || limitError(message) ? 'limited' : 'failed';
+    state.status = !state.pairPending && (error?.limited || limitError(message)) ? 'limited' : 'failed';
     const currentPermits = state.grants?.operations ?? [];
     if (error?.operationSession && currentPermits.length &&
         currentPermits.every(permit => operationIssuance(state, permit)?.status === 'unused')) {
@@ -698,7 +757,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     } else {
       state.error = message;
       if (!currentPermits.length || !currentPermits.every(permit => operationIssuance(state, permit)?.status === 'unused')) delete state.session;
-      failure = { message, kind: error?.kind ?? 'process' };
+      failure = { message, kind: state.pairPending ? 'pair-interrupted' : error?.kind ?? 'process' };
     }
     metric.outcome = 'error';
     event(state, state.status, message, base);
@@ -736,7 +795,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     state.status = 'ready';
     delete state.error;
     save(state, base);
-    return executeStep(state, runner, base, limits, validate, check, checked, { review, validateTasks, describeGit });
+    return executeStep(state, runner, base, limits, validate, check, checked, { review, validateTasks, describeGit, pair });
   }
   return state;
 }
@@ -799,7 +858,7 @@ export async function loadStanding(state, base, folder, log = (type, detail) => 
 
 export async function run(state, runner = runCodex, base = dataRoot, onProgress = () => {}, check = preflight, limits = rateLimits, validate = validatePrereview,
   { extendReservation, grantCheck, delegationFolder, waitLimits = false, now = Date.now, wait = sleep, waitBudget = { used: 0 },
-    review, validateTasks, describeGit } = {}) {
+    review, validateTasks, describeGit, pair } = {}) {
   if (state.status === 'closed') throw new Error('終了した案件は実行できません');
   if (state.status !== 'ready') return state;
   await loadStanding(state, base, delegationFolder);
@@ -821,7 +880,7 @@ export async function run(state, runner = runCodex, base = dataRoot, onProgress 
   if (!await prepare(state, base, check)) { onProgress(state); return state; }
   const checked = new Set(state.stage === 'execute' ? ['execute:codex'] : []);
   while (state.status === 'ready') {
-    await executeStep(state, runner, base, limits, validate, check, checked, { review, validateTasks, describeGit });
+    await executeStep(state, runner, base, limits, validate, check, checked, { review, validateTasks, describeGit, pair });
     const permission = state.status === 'waiting' && state.permission;
     if (permission?.operations?.length && !state.answers.at(-1)?.inquiry) {
       await settleOperationRequest(state, base);

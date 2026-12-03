@@ -4,7 +4,7 @@ import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
 import { openSpecRoot, storeArgs, runOpenSpec, separateOpenSpec, changeDirectories } from './changes.js';
 import { resolveCodex, resolveExecutable, spawnCommand, windowsSandboxArgs, sandboxProfileArgs } from './commands.js';
-import { assignment, codexApproval, stagesFor, validateExecuteAssignment } from './config.js';
+import { assignment, codexApproval, readConfig, stagesFor, validateExecuteAssignment } from './config.js';
 import { codexSession } from './codex-app-server.js';
 
 export function execpolicyRules(target, codexHome = process.env.CODEX_HOME ?? join(homedir(), '.codex')) {
@@ -89,15 +89,16 @@ export function checkCommand(command, args, cwd, timeout = 15_000, thread) {
   });
 }
 
-export async function preflight(state, check = checkCommand, locate = resolveCodex, locateClaude = () => resolveExecutable('claude'), spec = runOpenSpec) {
+export async function preflight(state, check = checkCommand, locate = resolveCodex, locateClaude = () => resolveExecutable('claude'), spec = runOpenSpec, config = readConfig) {
   const report = { startedAt: new Date().toISOString(), target: state.target, checks: [], ok: false, execpolicyRules: execpolicyRules(state.target),
     ...(process.platform === 'win32' ? { requestedWindowsSandbox: 'elevated' } : {}) };
   let name = '開発対象';
   try {
     if (!statSync(state.target).isDirectory()) throw new Error('ディレクトリではありません');
     report.checks.push({ name, ok: true });
-    name = 'executeのモデル';
-    validateExecuteAssignment(state);
+    name = 'モデル設定';
+    const settings = config();
+    validateExecuteAssignment(state, settings);
     if (state.kind === 'change') {
       name = 'OpenSpecルートの解決';
       const root = openSpecRoot(state).root;
@@ -121,7 +122,7 @@ export async function preflight(state, check = checkCommand, locate = resolveCod
           '--', process.execPath, '-e', 'process.exit(0)'], SANDBOX_TIMEOUT,
       ]),
     ];
-    if (state.attemptAssignment?.cli === 'claude' || stagesFor(state.kind).some(stage => assignment({ ...state, stage }).cli === 'claude')) {
+    if (settings.pairAgent || state.attemptAssignment?.cli === 'claude' || stagesFor(state.kind).some(stage => assignment({ ...state, stage }, settings).cli === 'claude')) {
       name = 'Claude実行ファイル';
       const claude = locateClaude();
       if (!claude) throw new Error('Claude CLIを導入してください');

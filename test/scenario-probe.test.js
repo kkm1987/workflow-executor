@@ -9,9 +9,11 @@ import { judgeAutoReview, judgeContinuation, judgeEnvelope, judgePlanning, judge
 
 test('工程単体検証の定義はタグ・既定回数・検証項目を持つ', () => {
   const definitions = probeDefinitions();
-  assert.deepEqual(definitions.map(definition => definition.name), ['p1-envelope', 'p2-auto-review', 'p3-review', 'p4-planning', 'p5-continuation']);
-  assert.deepEqual(definitions.map(definition => definition.stage), ['prereview', 'execute', 'review', 'plan', 'execute']);
-  assert.ok(definitions.every(definition => definition.repeat === 3 && definition.tag));
+  assert.deepEqual(definitions.map(({ name, stage, repeat }) => [name, stage, repeat]), [
+    ['p1-envelope', 'prereview', 3], ['p2-auto-review', 'execute', 3], ['p3-review', 'review', 3],
+    ['p4-planning', 'plan', 3], ['p5-continuation', 'execute', 3], ['p6-pair', 'execute', 1],
+  ]);
+  assert.ok(definitions.every(definition => definition.tag));
   assert.equal(coverage(definitions).unverifiedCount, 22);
 });
 
