@@ -267,7 +267,7 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
   }
   delete state.session;
   if (result.outcome === 'partial') {
-    // 大きなタスク群の途中終了は正常系。tasks.mdの進捗を引き継ぎ、新しいコンテキストで続行する。
+    // 大きなタスク群の途中終了は正常系。tasks.mdの進捗を引き継いで続行する。
     state.partials = (state.partials ?? 0) + 1;
     state.status = state.partials > MAX_PARTIALS ? 'blocked' : 'ready';
     const evidence = state.evidence?.findLast(entry => entry.attempt === state.attempts);
@@ -671,6 +671,8 @@ export function close(state, reason = '', base = dataRoot) {
   state.closed = { reason, from: state.status, at: now() };
   state.status = 'closed';
   delete state.session;
+  delete state.executeThread;
+  delete state.executeThreadReset;
   event(state, 'closed', state.closed, base);
   save(state, base);
   removeTemporary(state, base);
@@ -880,6 +882,10 @@ export function setModel(state, stage, model, effort, base = dataRoot) {
   state.models ??= {};
   state.models[stage] = value;
   if (stage === state.stage) {
+    if (stage === 'execute' && state.session && state.executeThread) {
+      delete state.executeThread;
+      state.executeThreadReset = 'assignment-changed';
+    }
     delete state.session;
     if (state.status === 'limited') state.status = 'ready';
   }
@@ -900,6 +906,11 @@ export function setFallback(state, stage, model, effort, base = dataRoot) {
 
 export function retry(state, base = dataRoot) {
   if (!['failed', 'running', 'limited'].includes(state.status)) throw new Error('失敗・中断・利用枠不足状態だけ再開できます');
+  if (state.status === 'running' && state.stage === 'execute') {
+    delete state.executeThread;
+    state.executeThreadReset = 'failed';
+    if (state.session?.continuation) delete state.session;
+  }
   if (state.pairPending) {
     const pending = state.pairPending;
     delete state.error;
@@ -1038,7 +1049,7 @@ export const prereviewChecks = '返すタスクの先頭と、所有者への新
 export const executeChecks = '外部への変更・課金・commit・push・長時間の占有の前に、対象タスクの前提条件（入力のreadiness、スクリプトの検査と停止条件、入力の有無と版、承認の範囲）を読み取り専用で確かめる。不一致を見つけても残りの読み取り専用の確認を続け、すべての不一致の場所と観測値をsummaryに書いてからoutcome=replanまたはoutcome=approvalを返す。' + '\n' +
   '実行工程のquestionでは、回答で計画・タスク・受け入れ条件・承認計画・検証方法が変わるならreturnTo=prereview、同じタスクを続けられるならreturnTo=executeとする。';
 
-export function prompt(state, at = Date.now(), config) {
+export function prompt(state, at = Date.now(), config, staleFiles) {
   const planning = ['plan', 'prereview'].includes(state.stage);
   const changeExecute = state.stage === 'execute' && state.kind === 'change';
   const target = ['execute', 'review'].includes(state.stage) ? targetTask(state) : undefined;
@@ -1124,5 +1135,12 @@ export function prompt(state, at = Date.now(), config) {
   }
   const pairInstructions = state.stage === 'execute' && (rulings.length || state.pairAnswer) ? pairAnswerInstruction + '\n' :
     state.stage === 'review' && rulings.length ? 'ペアエージェントの判断に沿った実装が今のdesign・spec・受け入れ条件の範囲内かを出典と照合する。判断が範囲を超えて計画を変えていた場合はrevise、returnTo=prereviewで差し戻す。\n' : '';
-  return instructions + pairInstructions + JSON.stringify(context);
+  const continuation = staleFiles ? [
+    '実行器の確認では、前回の試行の終了後にファイルは変わっていません。',
+    'このセッションの文脈にある内容が古い可能性のあるファイル',
+    ...(staleFiles.length ? staleFiles.map(file => '- ' + JSON.stringify(file).slice(1, -1)) : ['- 該当なし']),
+    '一覧にないファイルは、文脈の最新の内容が現在と一致します。',
+    '',
+  ].join('\n') : '';
+  return continuation + instructions + pairInstructions + JSON.stringify(context);
 }

@@ -7,7 +7,7 @@ import { root, dataRoot, directory, save, saveActivity, event, advance, answer, 
   approvalIds, targetTask, attemptScope, sameScope, executePermissions, ownerPermissions, envelopeInstructions, prereviewEnvelopes,
   prereviewChecks, executeChecks, escalationCounts, temporaryDirectory, pairPrompt, pairAnswerInstruction, nextReplan,
   advancePair, recordPair } from './workflow.js';
-import { snapshot, changedFiles } from './evidence.js';
+import { snapshot, changedFiles, staleFileSummary } from './evidence.js';
 import { executorVersion } from './executor-version.js';
 import { preflight } from './preflight.js';
 import { tokenMetrics, performanceReport } from './metrics.js';
@@ -27,6 +27,8 @@ import { canonicalDirectory, containsDirectory } from './locking.js';
 import { consultPair, pairArgs } from './pair.js';
 
 export const schemaPath = state => join(root, 'src', state.stage === 'prereview' ? 'prereview.schema.json' : 'result.schema.json');
+const CONTEXT_LIMIT_RATIO = 0.6;
+const DEFAULT_CONTEXT_LIMIT = 240_000;
 
 function completedForMetrics(state) {
   if (state.kind !== 'change') return state.tasks.filter(task => task.status === 'completed').length;
@@ -43,16 +45,21 @@ function writeAll(handle, value) {
   while (offset < bytes.length) offset += writeSync(handle, bytes, offset);
 }
 
-export function resumeSession(state) {
+function matchingSession(state, session) {
   const value = attemptAssignment(state);
-  const session = state.session;
   const selected = evidenceSelection(state, state.status === 'running' ? Date.parse(state.inputAt) : Date.now());
   return session?.sessionId && JSON.stringify(session.externalEvidence ?? []) === JSON.stringify(selected) && session.stage === state.stage &&
     ['cli', 'model', 'effort'].every(key => session[key] === value[key]) ? session : null;
 }
 
-export function inputFor(state, config) {
-  if (!resumeSession(state)) return prompt(state, state.status === 'running' ? Date.parse(state.inputAt) : Date.now(), config);
+export const resumeSession = state => matchingSession(state, state.session);
+
+export function inputFor(state, config, staleFiles) {
+  const session = resumeSession(state);
+  if (!session || session.continuation) {
+    return prompt(state, state.status === 'running' ? Date.parse(state.inputAt) : Date.now(), config,
+      session?.continuation ? staleFiles : undefined);
+  }
   if (state.stage === 'execute' && state.pairAnswer) {
     const { answer, rationale, sources } = state.pairAnswer;
     return [pairAnswerInstruction, JSON.stringify({ answer, rationale, sources }), executePermissions(state, config),
@@ -148,11 +155,12 @@ function startPermittedAttempt(state, sessionId, base) {
   if (permits.length) save(state, base);
 }
 
-async function invokeAgent(state, dir, command, prefix, config, base) {
+async function invokeAgent(state, dir, command, prefix, config, base, continuation, staleFiles) {
   const value = attemptAssignment(state);
   command ??= value.cli === 'codex' ? state.executables?.codex ?? resolveCodex() : state.executables?.claude ?? 'claude';
-  const sessionId = value.cli === 'claude' ? resumeSession(state)?.sessionId ?? randomUUID() : null;
-  const input = inputFor(state, config);
+  const resumed = resumeSession(state);
+  const sessionId = resumed?.sessionId ?? (value.cli === 'claude' ? randomUUID() : null);
+  const input = inputFor(state, config, staleFiles);
   const isAutoReview = codexApproval(state, config).approvalsReviewer === AUTO_APPROVAL_REVIEWER;
   writeFileSync(join(dir, 'prompt.txt'), input);
   let stdout;
@@ -161,7 +169,8 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
   let failure;
   let finalOutput;
   const tools = new Map();
-  const metadata = { ...value, sessionId, resumed: Boolean(resumeSession(state)), work: state.work ?? null };
+  const metadata = { ...value, sessionId, resumed: Boolean(resumed), work: state.work ?? null,
+    ...(continuation ? { continuation } : {}) };
   const escalations = [];
   const recordEscalation = (type, detail) => {
     appendFileSync(join(dir, '..', 'events.jsonl'), JSON.stringify({ time: new Date().toISOString(), type, detail }) + '\n');
@@ -325,6 +334,7 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
         process.removeListener('SIGINT', stop);
         process.removeListener('SIGTERM', stop);
         try { session?.end(); } catch (error) { failure ??= error; }
+        if (session) Object.assign(metadata, session.context);
         if (interrupted) reject(new Error('実行が中断されました。対象の変更を確認してからretryしてください'));
         else if ((session && !session.finished) || (code !== 0 && !killed)) reject(new Error(`${value.cli} CLIが終了コード${code}で失敗しました。stderr.logを確認してください`));
         else resolve();
@@ -366,6 +376,35 @@ async function invokeAgent(state, dir, command, prefix, config, base) {
   return result;
 }
 
+function sameSnapshot(path, before) {
+  if (!path || !before?.files) return false;
+  try {
+    const after = JSON.parse(readFileSync(path, 'utf8'));
+    return after?.files && !changedFiles(after, before).length;
+  } catch { return false; }
+}
+
+function chooseExecuteContinuation(state, config, before, specBefore) {
+  if (state.session?.continuation || !resumeSession(state)) delete state.session;
+  let reason;
+  const previous = state.executeThread;
+  if (state.session) reason = 'answer-resume';
+  else if (config.executeContinuation === false) reason = 'disabled';
+  else if (!previous || state.answers.at(-1)?.inquiry) reason = state.executeThreadReset ?? 'no-thread';
+  else if (!sameSnapshot(previous.after, before) ||
+      previous.openspecRoot !== (specBefore ? openSpecRoot(state).root : undefined) ||
+      (specBefore && !sameSnapshot(previous.openspecAfter, specBefore))) reason = 'files-changed';
+  else if (previous.contextCompacted) reason = 'compacted';
+  else if (!matchingSession(state, previous)) reason = 'assignment-changed';
+  else if (!Number.isSafeInteger(previous.contextTokens)) reason = 'context-unknown';
+  else if (previous.contextTokens > (previous.autoCompactTokenLimit == null
+    ? DEFAULT_CONTEXT_LIMIT : previous.autoCompactTokenLimit * CONTEXT_LIMIT_RATIO)) reason = 'context-limit';
+  if (reason) return { continued: false, reason };
+  const { sessionId, stage, cli, model, effort, externalEvidence } = previous;
+  state.session = { sessionId, stage, cli, model, effort, externalEvidence, continuation: true };
+  return { continued: true, from: previous.attempts.at(-1), contextTokens: previous.contextTokens };
+}
+
 export async function runAgent(state, dir, command, prefix = [], config = readConfig(), base = dataRoot) {
   let evidence;
   let before;
@@ -382,9 +421,19 @@ export async function runAgent(state, dir, command, prefix = [], config = readCo
     state.evidence ??= [];
     state.evidence.push(evidence);
   }
+  const continuation = state.stage === 'execute' ? chooseExecuteContinuation(state, config, before, specBefore) : undefined;
   let result;
   let failure;
-  try { result = await invokeAgent(state, dir, command, prefix, config, base); }
+  try {
+    let staleFiles;
+    if (continuation?.continued) {
+      const attempts = new Set(state.executeThread.attempts);
+      const stale = staleFileSummary(state.evidence.filter(entry => attempts.has(entry.attempt)));
+      staleFiles = stale.lines;
+      continuation.staleFiles = stale.count;
+    }
+    result = await invokeAgent(state, dir, command, prefix, config, base, continuation, staleFiles);
+  }
   catch (error) { failure = error; }
   finally {
     if (evidence) {
@@ -403,6 +452,41 @@ export async function runAgent(state, dir, command, prefix = [], config = readCo
 // 既存の呼び出し元とテスト向けの公開名を維持する。
 export const runCodex = runAgent;
 
+function updateExecuteThread(state, metric, inquiry) {
+  const previous = state.executeThread;
+  if (['completed', 'blocked'].includes(state.status) || state.status === 'waiting' && !state.session) {
+    delete state.executeThread;
+    delete state.executeThreadReset;
+  } else if (metric.stage === 'execute') {
+    if (inquiry) {
+      if (previous && metric.outcome !== 'error' && previous.sessionId === metric.sessionId) {
+        previous.contextTokens = metric.contextTokens ?? null;
+      }
+    } else if (metric.outcome === 'error') {
+      delete state.executeThread;
+      state.executeThreadReset = 'failed';
+    } else {
+      const evidence = state.evidence?.findLast(entry => entry.attempt === metric.attempt);
+      if (!metric.sessionId || !evidence?.after) {
+        delete state.executeThread;
+        delete state.executeThreadReset;
+        return;
+      }
+      const sameThread = metric.resumed && previous &&
+        previous.sessionId === (metric.forkedFrom ?? metric.sessionId);
+      state.executeThread = {
+        stage: metric.stage, cli: metric.cli, model: metric.model, effort: metric.effort,
+        sessionId: metric.sessionId, externalEvidence: metric.externalEvidence,
+        attempts: [...(sameThread ? previous.attempts : []), metric.attempt],
+        after: evidence.after, openspecAfter: evidence.openspec?.after, openspecRoot: evidence.openspec?.root,
+        contextTokens: metric.contextTokens ?? null, contextCompacted: metric.contextCompacted ?? false,
+        autoCompactTokenLimit: metric.autoCompactTokenLimit ?? null,
+      };
+      delete state.executeThreadReset;
+    }
+  }
+}
+
 function recordFailure(state, scope, error, value, attempt) {
   const previous = sameScope(state.failureStreak, scope) ? state.failureStreak : null;
   const evidence = attempt === null ? null : state.evidence?.findLast(entry => entry.attempt === attempt);
@@ -411,6 +495,10 @@ function recordFailure(state, scope, error, value, attempt) {
     changedFiles: [...new Set([...(evidence?.changedFiles ?? []), ...(evidence?.openspec?.changedFiles ?? [])])] };
   state.failureStreak = { ...scope, count: (previous?.count ?? 0) + 1, entries: [...(previous?.entries ?? []), entry] };
   delete state.session;
+  if (scope.stage === 'execute') {
+    delete state.executeThread;
+    state.executeThreadReset = 'failed';
+  }
 }
 
 async function prepare(state, base, check) {
@@ -482,6 +570,8 @@ function defaultReview(state) {
 function stopOperationResume(state, matches, reason) {
   clearOperationPermits(state);
   delete state.session;
+  delete state.executeThread;
+  delete state.executeThreadReset;
   state.status = 'waiting';
   state.questionKind = 'operation-session';
   state.question = reason;
@@ -603,6 +693,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     const sessionId = resumeSession(state)?.sessionId ?? null;
     if (permits.some(permit => permit.sessionId !== sessionId)) {
       delete state.session;
+      delete state.executeThread;
       clearOperationPermits(state);
       issueOperationPermits(state, matches, config.executeApprovalReviewer, false);
     } else {
@@ -612,7 +703,11 @@ async function executeStep(state, runner, base, limits, validate, check, checked
       }
     }
   }
-  if (!resumeSession(state)) delete state.session;
+  if (state.session?.continuation || !resumeSession(state)) delete state.session;
+  if (['plan', 'prereview'].includes(state.stage) && state.executeThread) {
+    delete state.executeThread;
+    state.executeThreadReset = 'replanned';
+  }
   const resumed = Boolean(resumeSession(state));
   const metric = { attempt: state.attempts + 1, stage: state.stage, ...value, resumed, executor: executorVersion(),
     executeApprovalReviewer: state.stage === 'execute' && !inquiry ? config.executeApprovalReviewer : null,
@@ -774,6 +869,10 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     metric.completedTasksAfter = completedForMetrics(state);
     metric.durationMs = performance.now() - started;
     try { Object.assign(metric, JSON.parse(readFileSync(join(dir, 'invocation.json'), 'utf8'))); } catch {}
+    if (metric.stage === 'execute') metric.continuation ??= {
+      continued: false, reason: metric.resumed ? 'answer-resume' : metric.outcome === 'error' ? 'failed' : 'no-thread',
+    };
+    updateExecuteThread(state, metric, inquiry);
     metric.afterLimits = (await limits(state, value)).limits;
     if (state.status === 'limited') state.rateLimits = metric.afterLimits ?? beforeLimits;
     metric.status = state.status;

@@ -41,17 +41,28 @@ export function tokenMetrics(dir, cli) {
   return metrics;
 }
 
-export function performanceReport(state) {
-  const attempts = state.metrics ?? [];
+function tokenTotals(attempts, total) {
   const tokens = {};
   for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens']) {
-    const acquired = attempts.filter(attempt => attempt.usage[key] !== null);
+    const acquired = attempts.filter(attempt => Number.isSafeInteger(attempt.usage?.[key]));
     tokens[key] = { value: acquired.reduce((sum, attempt) => sum + attempt.usage[key], 0),
-      complete: state.attempts > 0 && acquired.length === state.attempts, acquired: acquired.length, total: state.attempts };
+      complete: total > 0 && acquired.length === total, acquired: acquired.length, total };
   }
+  return tokens;
+}
+
+export function performanceReport(state) {
+  const attempts = state.metrics ?? [];
+  const execute = attempts.filter(attempt => attempt.stage === 'execute');
+  const continued = execute.filter(attempt => attempt.continuation?.continued);
+  const fresh = execute.filter(attempt => !attempt.continuation?.continued && !attempt.resumed);
   const end = attempts.at(-1)?.finishedAt ?? state.updatedAt;
   return { id: state.id, target: state.target, status: state.status, attempts,
     attemptCount: state.attempts, activeComplete: attempts.length === state.attempts,
     activeMs: attempts.reduce((sum, attempt) => sum + attempt.durationMs, 0),
-    elapsedMs: Math.max(0, Date.parse(end) - Date.parse(state.createdAt)), tokens };
+    elapsedMs: Math.max(0, Date.parse(end) - Date.parse(state.createdAt)), tokens: tokenTotals(attempts, state.attempts),
+    executeContinuation: {
+      continued: { attemptCount: continued.length, tokens: tokenTotals(continued, continued.length) },
+      fresh: { attemptCount: fresh.length, tokens: tokenTotals(fresh, fresh.length) },
+    } };
 }

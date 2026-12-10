@@ -4,13 +4,14 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { root, create, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, pairPrompt, summarizeEvidence, summary, brief, list, dashboard } from '../src/workflow.js';
+import { root, create, close, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, pairPrompt, summarizeEvidence, summary, brief, list, dashboard } from '../src/workflow.js';
 import { step as nativeStep, run as nativeRun, codexArgs, codexThread, runCodex, inputFor, claudeArgs } from '../src/executor.js';
 import { fakeCodex } from './fixtures/codex.js';
 import { largeStageEvidence } from './fixtures/stage-evidence.js';
-import { attemptAssignment } from '../src/config.js';
+import { attemptAssignment, readConfig } from '../src/config.js';
 import { preflight as nativePreflight, checkCommand, checkGrantAccess } from '../src/preflight.js';
 import { usage, performanceReport } from '../src/metrics.js';
+import { staleFileSummary } from '../src/evidence.js';
 import { taskGate, archive } from '../src/changes.js';
 
 const report = { scope: '入力検証の実装と受け入れ条件', decisions: [], verification: '試験で確認済み', remaining: 'なし' };
@@ -32,6 +33,17 @@ function fixture(t) {
   return { base, target, state: create(target, '入力を検証して保存する', base) };
 }
 const task = { title: '入力検証', acceptance: '空の入力は保存されない' };
+
+test('実装の継続は既定で有効で、真偽値を指定できる', t => {
+  const { base } = fixture(t);
+  const path = join(base, 'workflow.config.json');
+  const config = readConfig();
+  for (const [value, expected] of [[undefined, true], [true, true], [false, false], [null, null], ['true', null], [1, null]]) {
+    writeFileSync(path, JSON.stringify({ ...config, executeContinuation: value }));
+    if (expected === null) assert.throws(() => readConfig(path), /executeContinuationの指定が不正/);
+    else assert.equal(readConfig(path).executeContinuation, expected);
+  }
+});
 
 test('証拠を変更せず、試行の記録と判断件数、変更ファイルの和集合を返す', () => {
   const specFile = 'openspec/changes/sample/tasks.md';
@@ -97,6 +109,198 @@ test('試行の計測と詳細表示に自動レビューの通知件数また�
 const decisions = { requirements: '要求と受け入れ条件を確認', granularity: '独立検証できる最小単位', architecture: '既存の標準機能で実装' };
 const ok = (tasks = []) => ({ report, returnTo: 'none', outcome: 'ok', cause: '', summary: '確認済み', question: '', decisions, tasks });
 const revise = { report, returnTo: 'prereview', outcome: 'revise', cause: '', summary: '空入力が保存されるため修正が必要', question: '', tasks: [] };
+
+function continuationFixture(t) {
+  const { state, base, target } = fixture(t);
+  execFileSync('git', ['init', '-q', target]);
+  state.models.plan = { model: 'gpt-6-luna', effort: 'low' };
+  state.fallbacks = { plan: null };
+  const fake = join(base, 'fake.cjs');
+  const config = readConfig();
+  const execute = (result = ok(), { tokens = 100, limit = null, compacted = false, fork = false, beforeResult = '' } = {}) =>
+    nativeStep(state, (current, dir) => {
+      fakeCodex(fake, `
+        ${beforeResult}
+        ${compacted ? "notify('item/completed', { item: { type: 'contextCompaction' } });" : ''}
+        notify('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 200, cachedInputTokens: 50, outputTokens: 2 },
+          last: ${tokens === null ? 'null' : JSON.stringify({ inputTokens: tokens - 1, outputTokens: 1 })} } });
+        finish(${JSON.stringify(result)});
+      `, "notify('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 100, cachedInputTokens: 20, outputTokens: 1 } } });", `
+        if (${fork} && message.method === 'thread/resume') {
+          send({ id: message.id, error: { message: 'active writer' } }); return;
+        }
+        if (['thread/start', 'thread/fork'].includes(message.method)) {
+          send({ id: message.id, result: { thread: { id: 'thread-${current.attempts}' } } }); return;
+        }
+        if (message.method === 'config/read') {
+          send({ id: message.id, result: { config: { model_auto_compact_token_limit: ${limit} } } });
+        }
+      `);
+      return runCodex(current, dir, process.execPath, [fake], config, base);
+    }, base, passed, async () => ({ limits: null }), async () => [], undefined, { retryFailures: false, pair: { setting: null } });
+  const readAttempt = (name, attempt = state.attempts) =>
+    readFileSync(join(base, state.id, `attempt-${String(attempt).padStart(4, '0')}`, name), 'utf8');
+  return { state, base, target, config, execute, readAttempt };
+}
+
+for (const [options, change, reason] of [
+  [{}, ({ target }) => writeFileSync(join(target, 'added.txt'), '外部の変更'), 'files-changed'],
+  [{}, ({ state }) => { state.models.execute = { model: 'gpt-6-luna', effort: state.executeThread.effort }; }, 'assignment-changed'],
+  [{}, ({ state }) => { state.models.execute = { model: state.executeThread.model, effort: 'ultra' }; }, 'assignment-changed'],
+  [{}, ({ state }) => { state.externalEvidence = [{ id: 'E1', name: '外部証拠', expiresAt: '2999-01-01T00:00:00.000Z' }]; }, 'assignment-changed'],
+  [{ tokens: 250_000 }, () => {}, 'context-limit'],
+  [{ tokens: 190_000, limit: 300_000 }, () => {}, 'context-limit'],
+  [{ tokens: null }, () => {}, 'context-unknown'],
+  [{ compacted: true }, () => {}, 'compacted'],
+  [{}, ({ config }) => { config.executeContinuation = false; }, 'disabled'],
+]) test(`実装を新規セッションで始める条件（${reason} ${JSON.stringify(options)}）`, async t => {
+  const f = continuationFixture(t);
+  const partial = { ...ok(), outcome: 'partial' };
+  await f.execute(ok([task]));
+  await f.execute(partial, options);
+  assert.equal(f.state.executeThread.sessionId, 'thread-2');
+  change(f);
+  await f.execute(ok());
+  const metric = f.state.metrics.at(-1);
+  assert.deepEqual(metric.continuation, { continued: false, reason });
+  assert.equal(metric.resumed, false);
+  assert.deepEqual(f.state.executeThread.attempts, [3]);
+});
+
+test('別のOpenSpecルートの変更でも実装を新規セッションで始める', async t => {
+  const f = continuationFixture(t);
+  const spec = join(f.base, 'spec');
+  mkdirSync(join(spec, 'openspec'), { recursive: true });
+  execFileSync('git', ['init', '-q', spec]);
+  Object.assign(f.state, { kind: 'change', change: 'sample-change', models: {}, fallbacks: {}, openspec: { root: spec },
+    stage: 'execute', tasks: [{ ...task, status: 'pending' }] });
+  await f.execute({ ...ok(), outcome: 'partial' });
+  writeFileSync(join(spec, 'openspec', 'changed.md'), '外部の変更');
+  await f.execute();
+  assert.equal(f.state.metrics.at(-1).continuation.reason, 'files-changed');
+});
+
+test('途中終了とレビューの差し戻しで継続し、forkしたIDを引き継いでcloseで破棄する', async t => {
+  const f = continuationFixture(t);
+  await f.execute(ok([task]));
+  await f.execute({ ...ok(), outcome: 'partial' }, { tokens: 180_000, limit: 300_000 });
+  await f.execute(ok(), { fork: true });
+  assert.deepEqual(f.state.executeThread.attempts, [2, 3]);
+  assert.equal(f.state.executeThread.sessionId, 'thread-3');
+  assert.equal(f.state.metrics.at(-1).continuation.from, 2);
+  await f.execute({ ...revise, returnTo: 'execute' });
+  await f.execute();
+  assert.equal(f.state.metrics.at(-1).sessionId, 'thread-3');
+  assert.equal(f.state.metrics.at(-1).continuation.from, 3);
+  assert.match(f.readAttempt('prompt.txt'), /空入力が保存されるため修正が必要/);
+  close(f.state, '', f.base);
+  assert.equal(load(f.state.id, f.base).executeThread, undefined);
+});
+
+test('再計画・失敗・進捗のない途中終了で実装スレッドを破棄する', async t => {
+  const f = continuationFixture(t);
+  await f.execute(ok([task]));
+  await f.execute({ ...ok(), outcome: 'replan' });
+  await f.execute(ok([task]));
+  assert.equal(f.state.executeThread, undefined);
+  await f.execute({ ...ok(), outcome: 'error', cause: 'environment' });
+  assert.equal(f.state.metrics.at(-1).continuation.reason, 'replanned');
+  assert.equal(f.state.executeThread, undefined);
+  retry(f.state, f.base);
+  const partial = { ...ok(), outcome: 'partial' };
+  await f.execute(partial);
+  assert.equal(f.state.metrics.at(-1).continuation.reason, 'failed');
+  await f.execute(partial);
+  assert.equal(f.state.status, 'waiting');
+  assert.equal(f.state.executeThread, undefined);
+  answer(f.state, 'この条件で続行', f.base);
+  await f.execute();
+  assert.equal(f.state.metrics.at(-1).continuation.reason, 'no-thread');
+  assert.match(f.readAttempt('prompt.txt'), /この条件で続行/);
+});
+
+test('確認の質問は大きさだけを更新し、所有者の回答は従来の入力で再開する', async t => {
+  const f = continuationFixture(t);
+  const question = { ...ok(), outcome: 'question', returnTo: 'execute', question: '対象を確認してください' };
+  await f.execute(ok([task]));
+  await f.execute(question);
+  const previous = structuredClone(f.state.executeThread);
+  answer(f.state, 'どうしてですか', f.base, true);
+  await f.execute(question, { tokens: 345 });
+  assert.deepEqual(f.state.executeThread, { ...previous, contextTokens: 345 });
+  assert.match(f.readAttempt('prompt.txt'), /^回答ではなく確認の質問/);
+  answer(f.state, '対象を確認しました', f.base);
+  f.config.executeContinuation = false;
+  await f.execute({ ...ok(), outcome: 'partial' });
+  assert.match(f.readAttempt('prompt.txt'), /^対象を確認しました\n/);
+  assert.equal(f.state.metrics.at(-1).continuation.reason, 'answer-resume');
+  assert.deepEqual(f.state.executeThread.attempts, [2, 4]);
+  f.config.executeContinuation = true;
+  await f.execute();
+  assert.equal(f.state.metrics.at(-1).continuation.from, 4);
+});
+
+test('古いファイルの一覧は入力とログを参照し、読み直したファイルを除く', t => {
+  const { base } = fixture(t);
+  const entry = (number, changedFiles, prompt, items) => {
+    const dir = join(base, String(number)); mkdirSync(dir);
+    const log = join(dir, 'codex.jsonl');
+    writeFileSync(join(dir, 'prompt.txt'), prompt);
+    writeFileSync(log, items.map(item => JSON.stringify({ type: 'item.completed', item })).join('\n'));
+    return { log, changedFiles };
+  };
+  const command = (command, output = '') => ({ type: 'command_execution', command, exit_code: 0, aggregated_output: output });
+  const edit = path => ({ type: 'file_change', changes: [{ path }] });
+  const first = entry(1, ['src/a.js', 'src/b.js', 'src/c.js', 'read-back.js', 'later.js', 'build/generated.js', 'command.js'],
+    'src/a.js と src/b.js', [
+      command('Get-Content src\\c.js'), command('Get-Content command.js'), command('node build.cjs'),
+      edit('C:\\target\\read-back.js'), command('Get-Content read-back.js'),
+      edit('later.js'),
+    ]);
+  const second = entry(2, [], '', [
+    { ...command('pwsh -Command "gc later.js"'), action_type: 'read', action_command: 'gc later.js' },
+    command("Write-Output 'cat command.js'"),
+  ]);
+  assert.deepEqual(staleFileSummary([first, second]), { lines: ['src/（3件）', 'command.js'], count: 4 });
+});
+
+for (const filesChanged of [false, true]) test(`2タスクの実装と独立レビューを通す（途中の外部変更 ${filesChanged}）`, async t => {
+  const f = continuationFixture(t);
+  const next = { title: '出力を表示する', acceptance: '保存済みの入力が表示される' };
+  await f.execute(ok([task, next]));
+  await f.execute(ok(), { beforeResult: `
+    fs.writeFileSync('input.js', '初版');
+    notify('item/completed', { item: { type: 'fileChange', id: 'input', status: 'completed',
+      changes: [{ path: 'input.js', kind: { type: 'add' } }] } });
+  ` });
+  await f.execute();
+  if (filesChanged) writeFileSync(join(f.target, 'input.js'), '外部の変更');
+  await f.execute();
+  const metric = JSON.parse(f.readAttempt('metrics.json'));
+  const input = f.readAttempt('prompt.txt');
+  assert.match(input, /出力を表示する/);
+  if (filesChanged) {
+    assert.deepEqual(metric.continuation, { continued: false, reason: 'files-changed' });
+    assert.equal(metric.sessionId, 'thread-4');
+  } else {
+    assert.deepEqual(metric.continuation, { continued: true, from: 2, contextTokens: 100, staleFiles: 1 });
+    assert.equal(metric.sessionId, 'thread-2');
+    assert.match(input, /^実行器の確認では、前回の試行の終了後にファイルは変わっていません。\n.*\n- input\.js\n一覧にないファイルは、文脈の最新の内容が現在と一致します。\nWorkflow Executorのexecute工程。/);
+  }
+  await f.execute();
+  assert.equal(f.state.metrics.at(-1).resumed, false);
+  assert.equal(f.state.metrics.at(-1).sessionId, 'thread-5');
+  await f.execute();
+  assert.equal(f.state.status, 'completed');
+  assert.equal(f.state.executeThread, undefined);
+  const { continued, fresh } = JSON.parse(readFileSync(join(f.base, f.state.id, 'performance.json'), 'utf8')).executeContinuation;
+  assert.equal(continued.attemptCount, filesChanged ? 0 : 1);
+  assert.equal(fresh.attemptCount, filesChanged ? 2 : 1);
+  assert.equal(continued.tokens.input_tokens.value, filesChanged ? 0 : 100);
+  assert.equal(continued.tokens.cached_input_tokens.value, filesChanged ? 0 : 30);
+  assert.equal(continued.tokens.output_tokens.value, filesChanged ? 0 : 1);
+  assert.equal(fresh.tokens.input_tokens.value, filesChanged ? 400 : 200);
+});
 
 const approvalItems = [{ tasks: '1.1', action: 'VMで検証', limits: '合計€20以内', stopWhen: '上限に達した場合', gate: 'plan',
   scripts: [], files: [], effect: 'external', costCheck: '起動前に見積額を確認', grants: { network: false, paths: [] } }];

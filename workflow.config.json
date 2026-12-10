@@ -1,4 +1,5 @@
 {
+  "executeContinuation": true,
   "models": {
     "request": {
       "plan": { "model": "claude-opus-5-5", "effort": "medium" },

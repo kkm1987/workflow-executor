@@ -12,6 +12,7 @@ export function execItem(item) {
       ...(item.processId == null ? {} : { process_id: item.processId }),
       ...(item.cwd == null ? {} : { cwd: item.cwd }),
       ...(item.commandActions?.length === 1 ? { action_command: item.commandActions[0].command } : {}),
+      ...(item.commandActions?.length === 1 && item.commandActions[0].type === 'read' ? { action_type: 'read' } : {}),
       aggregated_output: item.aggregatedOutput ?? '', exit_code: item.exitCode ?? null, status };
     case 'mcpToolCall': return { ...common, type: 'mcp_tool_call', server: item.server, tool: item.tool,
       arguments: item.arguments, result: item.result, error: item.error, status };
@@ -57,6 +58,7 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
   let turnStarted = false;
   let startUsage;
   let tokenUsage;
+  const context = { contextTokens: null, contextCompacted: false, autoCompactTokenLimit: null };
   let finalMessage;
   let finished = false;
   let interrupted = false;
@@ -79,9 +81,16 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
     while ((end = pending.indexOf('\n')) !== -1) {
       const line = pending.slice(0, end);
       pending = pending.slice(end + 1);
-      raw('receive', line + '\n');
       let message;
-      try { message = JSON.parse(line); } catch { continue; }
+      try { message = JSON.parse(line); } catch { raw('receive', line + '\n'); continue; }
+      if (message?.id === 6 && !message.method) {
+        const limit = message.result?.config?.model_auto_compact_token_limit;
+        if (Number.isSafeInteger(limit) && limit >= 0) context.autoCompactTokenLimit = limit;
+        // 実効設定全体には認証情報が含まれ得るため、取得対象の値だけをログに残す。
+        raw('receive', JSON.stringify({ id: 6, model_auto_compact_token_limit: context.autoCompactTokenLimit }) + '\n');
+        continue;
+      }
+      raw('receive', line + '\n');
       if (!message || typeof message !== 'object' || finished) continue;
       const { id, method, params = {} } = message;
       // サブエージェントの通知も同じ接続に届くため、親turnの状態には使わない。
@@ -114,6 +123,7 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
         }
         if (id === 1 && !interrupted) {
           send({ method: 'initialized', params: {} });
+          if (!probe && thread.cwd) send({ id: 6, method: 'config/read', params: { cwd: thread.cwd } });
           send({ id: 2, method: thread.threadId ? 'thread/resume' : 'thread/start', params: thread });
         } else if (id === 2 || id === 5) {
           if (probe) {
@@ -138,6 +148,7 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
           if (interrupted) interrupt();
         }
       } else if (method === 'item/started' || method === 'item/completed') {
+        if (!subagent && turnStarted && params.item.type === 'contextCompaction') context.contextCompacted = true;
         const item = execItem(params.item);
         if (item) emit({ type: method === 'item/started' ? 'item.started' : 'item.completed', item,
           ...(subagent ? { subagent: true } : {}) });
@@ -152,9 +163,12 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
         emit({ type: 'turn.started' });
         if (interrupted) interrupt();
       } else if (method === 'thread/tokenUsage/updated') {
-        const { total } = params.tokenUsage;
-        if (turnStarted) tokenUsage = total;
-        else startUsage = total;
+        const { total, last } = params.tokenUsage;
+        if (turnStarted) {
+          tokenUsage = total;
+          context.contextTokens = [last?.inputTokens, last?.outputTokens].every(value => Number.isSafeInteger(value) && value >= 0)
+            ? last.inputTokens + last.outputTokens : null;
+        } else startUsage = total;
       } else if (method === 'error') {
         // 自動再試行される途中のエラーはexecでも最終失敗として扱わない。
         if (!params.willRetry) emit({ type: 'error', ...params });
@@ -186,7 +200,7 @@ export function codexSession(child, { thread, turn, emit, raw, output, complete,
   };
   return {
     start: () => send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'workflow-executor', version: '1.0' } } }),
-    receive, interrupt,
+    receive, interrupt, context,
     end: () => { if (pending) { raw('receive', pending); pending = ''; } },
     get finished() { return finished; },
   };

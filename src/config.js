@@ -28,6 +28,8 @@ export function validateModel(value) {
 
 export function readConfig(path = new URL('../workflow.config.json', import.meta.url)) {
   const config = JSON.parse(readFileSync(path, 'utf8'));
+  if (config.executeContinuation === undefined) config.executeContinuation = true;
+  if (typeof config.executeContinuation !== 'boolean') throw new Error('executeContinuationの指定が不正です');
   if (config.executeApprovalReviewer === undefined) config.executeApprovalReviewer = 'auto-review';
   if (!['auto-review', 'executor'].includes(config.executeApprovalReviewer)) throw new Error('executeApprovalReviewerの指定が不正です');
   const disabled = config.codexDisabledSkills;

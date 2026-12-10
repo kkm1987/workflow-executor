@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { root, create } from '../src/workflow.js';
@@ -12,6 +13,7 @@ function fixture(t, body, onResume, onThread) {
   const dir = mkdtempSync(join(root, 'agent-docs', 'rpc-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const target = join(dir, 'target'); mkdirSync(target);
+  execFileSync('git', ['init', '-q', target]);
   const state = create(target, '試験', join(dir, 'data'));
   state.stage = 'review';
   const fake = join(target, 'fake.cjs'); fakeCodex(fake, body, onResume, onThread);
@@ -19,6 +21,38 @@ function fixture(t, body, onResume, onThread) {
   return { state, attempt, run: () => runAgent(state, attempt, process.execPath, [fake]) };
 }
 const lines = (attempt, file) => readFileSync(join(attempt, file), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+
+for (const [name, reply, limit] of [
+  ['閾値あり', { result: { config: { model_auto_compact_token_limit: 300_000, sensitive: 'private-config' } } }, 300_000],
+  ['閾値なし', { result: { config: { model_auto_compact_token_limit: null } } }, null],
+  ['取得エラー', { error: { code: -32601, message: 'Unknown method' } }, null],
+]) test(`実装時のコンテキストを計測する（${name}）`, () => {
+  const sent = [];
+  const raw = [];
+  const session = codexSession({ stdin: { write: line => sent.push(JSON.parse(line)) } }, {
+    thread: { cwd: 'target' }, turn: {}, emit() {}, raw: (...entry) => raw.push(entry), output() {},
+    complete() {}, fail: error => { throw error; },
+  });
+  const receive = message => session.receive(Buffer.from(JSON.stringify(message) + '\n'));
+  receive({ id: 1, result: {} });
+  assert.deepEqual(sent.map(entry => entry.method), ['initialized', 'config/read', 'thread/start']);
+  const request = sent[1];
+  assert.deepEqual(request.params, { cwd: 'target' });
+  receive({ id: request.id, ...reply });
+  receive({ id: 2, result: { thread: { id: 'main' } } });
+  receive({ method: 'turn/started', params: { turn: { id: 'turn' } } });
+  const notifyUsage = (threadId, inputTokens, outputTokens) => receive({ method: 'thread/tokenUsage/updated',
+    params: { threadId, tokenUsage: { total: { inputTokens: 900 }, last: { inputTokens, outputTokens } } } });
+  notifyUsage('main', 40, 4);
+  notifyUsage('main', 20, 3);
+  notifyUsage('child', 500, 7);
+  const compact = threadId => receive({ method: 'item/completed', params: { threadId, item: { type: 'contextCompaction' } } });
+  compact('child');
+  assert.deepEqual(session.context, { contextTokens: 23, contextCompacted: false, autoCompactTokenLimit: limit });
+  compact('main');
+  assert.equal(session.context.contextCompacted, true);
+  assert.doesNotMatch(JSON.stringify(raw), /private-config/);
+});
 
 for (const [resumeError, forkError] of [
   ['already has an active writer', null],
@@ -108,11 +142,15 @@ test('RPCの初期化・再開・承認方針・スキーマ・effortと最終�
   const { state, attempt, run } = fixture(t, `
     notify('unknown', { value: '生ログのみ' });
     notify('item/completed', { item: { type: 'agentMessage', id: 'comment', text: '日本語の報告' } });
-    notify('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 17, cachedInputTokens: 4, outputTokens: 6 } } });
+    notify('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 17, cachedInputTokens: 4, outputTokens: 6 },
+      last: { inputTokens: 7, outputTokens: 1 } } });
+    notify('item/completed', { item: { type: 'contextCompaction', id: 'compact' } });
     finish({ summary: '最後' });`, `
     notify('thread/tokenUsage/updated', { threadId: 'old', tokenUsage: { total: { inputTokens: 6, cachedInputTokens: 1, outputTokens: 2 } } });
     notify('thread/tokenUsage/updated', { threadId: 'old', tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 3, outputTokens: 5 } } });
-    notify('thread/tokenUsage/updated', { threadId: 'child', tokenUsage: { total: { inputTokens: 99, cachedInputTokens: 99, outputTokens: 99 } } });`);
+    notify('thread/tokenUsage/updated', { threadId: 'child', tokenUsage: { total: { inputTokens: 99, cachedInputTokens: 99, outputTokens: 99 } } });`, `
+    if (message.method === 'config/read') send({ id: message.id, result: { config: { model_auto_compact_token_limit: 300000 } } });
+  `);
   state.attemptAssignment = { cli: 'codex', model: 'gpt-6-luna', effort: 'high' };
   state.session = { ...state.attemptAssignment, stage: 'review', sessionId: 'old' };
   state.answers = [{ answer: '回答' }];
@@ -131,6 +169,8 @@ test('RPCの初期化・再開・承認方針・スキーマ・effortと最終�
   assert.deepEqual(usage(attempt), { input_tokens: 7, cached_input_tokens: 1, output_tokens: 1 });
   assert.deepEqual(lines(attempt, 'codex.jsonl').at(-1).thread_usage, { input_tokens: 17, cached_input_tokens: 4, output_tokens: 6 });
   assert.equal(lines(attempt, 'codex.jsonl')[0].thread_id, 'old');
+  const { contextTokens, contextCompacted, autoCompactTokenLimit } = JSON.parse(readFileSync(join(attempt, 'invocation.json'), 'utf8'));
+  assert.deepEqual({ contextTokens, contextCompacted, autoCompactTokenLimit }, { contextTokens: 8, contextCompacted: true, autoCompactTokenLimit: 300_000 });
   assert.doesNotMatch(readFileSync(join(attempt, 'codex.jsonl'), 'utf8'), /生ログのみ/);
 });
 
