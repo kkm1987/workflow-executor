@@ -107,8 +107,9 @@ export function fallbackAssignment(state, config = readConfig()) {
   const value = Object.hasOwn(values, state.stage) ? values[state.stage] : config.fallbacks?.[state.kind ?? 'request']?.[state.stage];
   if (value === undefined || value === null) return null;
   const result = validateModel(value);
-  if (!result.model) throw new Error('代替モデル名が必要です');
-  if (result.cli === assignment(state, config).cli) throw new Error('代替には別CLIのモデルが必要です');
+  const target = `${state.kind ?? 'request'}の${state.stage}`;
+  if (!result.model) throw new Error(`${target}: 代替モデル名が必要です`);
+  if (result.cli === assignment(state, config).cli) throw new Error(`${target}: 代替には別CLIのモデルが必要です`);
   return result;
 }
 

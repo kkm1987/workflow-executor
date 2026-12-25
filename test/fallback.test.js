@@ -105,6 +105,8 @@ test('設定の既定値・上書き・明示無効化を検証し、不正値�
     config.fallbacks.request.plan = value;
     assert.throws(read);
   }
+  config.fallbacks.request.plan = codex;
+  assert.throws(read, /requestのplan: 代替には別CLI/);
   config.fallbacks.request = { unknown: claude };
   assert.throws(read, /工程/);
   config.fallbacks = [];

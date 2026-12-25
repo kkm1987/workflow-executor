@@ -59,7 +59,7 @@ export async function prepareRun(definition, directory, source = join(root, 'sce
   cpSync(scenarioConfig, join(executor, 'workflow.config.json'));
   if (definition.judge === 'pair') {
     const config = JSON.parse(readFileSync(scenarioConfig, 'utf8'));
-    const { pairAgent } = JSON.parse(readFileSync(join(root, 'workflow.config.json'), 'utf8'));
+    const pairAgent = { model: 'claude-opus-5-5', effort: 'medium', rebuildRatio: 0.4 };
     json(join(executor, 'workflow.config.json'), { ...config, pairAgent });
   }
   mkdirSync(external);

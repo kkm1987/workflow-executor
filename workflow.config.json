@@ -16,12 +16,10 @@
   },
   "fallbacks": {
     "request": {
-      "plan": { "model": "gpt-6.2-sol", "effort": "medium" },
       "review": { "model": "claude-sonnet-5-5", "effort": "medium" },
       "acceptance": { "model": "claude-sonnet-5-5", "effort": "medium" }
     },
     "change": {
-      "prereview": { "model": "gpt-6.2-sol", "effort": "medium" },
       "review": { "model": "claude-sonnet-5-5", "effort": "medium" },
       "acceptance": { "model": "claude-sonnet-5-5", "effort": "medium" }
     }
@@ -34,7 +32,6 @@
     "acceptance": ["openspec:kkm-openspec"]
   },
   "escalationReview": { "model": "gpt-6-luna", "effort": "medium" },
-  "pairAgent": { "model": "gpt-6.3-astra", "effort": "medium", "rebuildRatio": 0.4 },
   "limits": {
     "plan": { "primary": 20, "secondary": 10 },
     "prereview": { "primary": 20, "secondary": 10 },

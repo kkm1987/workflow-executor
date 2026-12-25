@@ -3,6 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readConfig } from '../src/config.js';
+
+// 以降のテストは固定の設定を使うため、運用中の設定を読み込めるかはここで確かめる。
+readConfig();
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const parent = join(root, 'agent-docs');
