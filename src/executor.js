@@ -54,11 +54,11 @@ function matchingSession(state, session) {
 
 export const resumeSession = state => matchingSession(state, state.session);
 
-export function inputFor(state, config, staleFiles) {
+export function inputFor(state, config, staleFiles, base = dataRoot) {
   const session = resumeSession(state);
   if (!session || session.continuation) {
     return prompt(state, state.status === 'running' ? Date.parse(state.inputAt) : Date.now(), config,
-      session?.continuation ? staleFiles : undefined);
+      session?.continuation ? staleFiles : undefined, base);
   }
   if (state.stage === 'execute' && state.pairAnswer) {
     const { answer, rationale, sources } = state.pairAnswer;
@@ -160,7 +160,7 @@ async function invokeAgent(state, dir, command, prefix, config, base, continuati
   command ??= value.cli === 'codex' ? state.executables?.codex ?? resolveCodex() : state.executables?.claude ?? 'claude';
   const resumed = resumeSession(state);
   const sessionId = resumed?.sessionId ?? (value.cli === 'claude' ? randomUUID() : null);
-  const input = inputFor(state, config, staleFiles);
+  const input = inputFor(state, config, staleFiles, base);
   const isAutoReview = codexApproval(state, config).approvalsReviewer === AUTO_APPROVAL_REVIEWER;
   writeFileSync(join(dir, 'prompt.txt'), input);
   let stdout;
@@ -730,7 +730,7 @@ async function executeStep(state, runner, base, limits, validate, check, checked
     const policy = await readGitDelegation(state.target, envelopeContext.get(state)?.folder, log);
     envelopeContext.set(state, { ...envelopeContext.get(state), gitPolicy: await describeGit(state.target, policy) });
   }
-  writeFileSync(join(dir, 'prompt.txt'), inputFor(state, config));
+  writeFileSync(join(dir, 'prompt.txt'), inputFor(state, config, undefined, base));
   save(state, base);
   event(state, 'started', { stage: state.stage, attempt: state.attempts }, base);
   let heartbeatError;

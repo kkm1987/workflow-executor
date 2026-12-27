@@ -239,6 +239,28 @@ export function advancePair(state, result, entry, session, base) {
   if (entry.decision === 'root') state.pairNote = { answer: entry.answer, rationale: entry.rationale, sources: entry.sources };
 }
 
+function reviewHistory(state, current = 0) {
+  const metrics = state.metrics ?? [];
+  const start = metrics.findLastIndex(m => m.stage === 'review' && m.outcome === 'ok' && m.status === 'ready');
+  const reviews = [];
+  let replans = 0, atPlan = 0, started = false;
+  for (const m of metrics.slice(start + 1)) {
+    if (m.stage === 'execute' || m.stage === 'review') started = true;
+    if (m.stage === 'review' && m.outcome === 'revise') reviews.push(m);
+    if (started && ['plan', 'prereview'].includes(m.stage) && m.outcome === 'ok') {
+      replans++;
+      atPlan = reviews.length;
+    }
+  }
+  const total = Math.max(reviews.length + current, state.tasks[targetTask(state)?.index]?.revisions ?? 0);
+  if (!total) return;
+  return {
+    summary: `${start < 0 ? '案件開始' : '前のタスク完了'}以降のレビュー差し戻しは累計${total}回、再計画は${replans}回。` +
+      (replans ? `直近の再計画後の差し戻しは${total - atPlan}回。` : ''),
+    recent: reviews.slice(-4).map(({ attempt }) => ({ attempt })),
+  };
+}
+
 export function advance(state, result, { reviews = {}, log = () => {}, base = dataRoot } = {}) {
   validateResult(result, state.stage, state);
   delete state.answerStage;
@@ -305,7 +327,9 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
       if (task.revisions > 3) {
         state.status = 'waiting';
         state.questionKind = 'rework-limit';
-        state.question = `同じタスクの実装が4回差し戻されました。最新の指摘: ${result.summary}\n指示を加えて続行: 回答を含む新しいコンテキストで同じタスクの実装を再開します。\n計画見直し: 回答で差し戻しを指示し、計画を見直します。\nclose: 案件を終了し、途中の変更は残します。どの対応にしますか？`;
+        // 今回の計測は advance の後に保存される。
+        const history = reviewHistory(state, 1);
+        state.question = `同じタスクの実装が4回差し戻されました。${history.summary}最新の指摘: ${result.summary}\n指示を加えて続行: 回答を含む新しいコンテキストで同じタスクの実装を再開します。\n計画見直し: 回答で差し戻しを指示し、計画を見直します。\nclose: 案件を終了し、途中の変更は残します。どの対応にしますか？`;
       }
       return;
     }
@@ -1049,8 +1073,14 @@ export const prereviewChecks = '返すタスクの先頭と、所有者への新
 export const executeChecks = '外部への変更・課金・commit・push・長時間の占有の前に、対象タスクの前提条件（入力のreadiness、スクリプトの検査と停止条件、入力の有無と版、承認の範囲）を読み取り専用で確かめる。不一致を見つけても残りの読み取り専用の確認を続け、すべての不一致の場所と観測値をsummaryに書いてからoutcome=replanまたはoutcome=approvalを返す。' + '\n' +
   '実行工程のquestionでは、回答で計画・タスク・受け入れ条件・承認計画・検証方法が変わるならreturnTo=prereview、同じタスクを続けられるならreturnTo=executeとする。';
 
-export function prompt(state, at = Date.now(), config, staleFiles) {
+export function prompt(state, at = Date.now(), config, staleFiles, base = dataRoot) {
   const planning = ['plan', 'prereview'].includes(state.stage);
+  const history = planning ? reviewHistory(state) : undefined;
+  for (const entry of history?.recent ?? []) {
+    const path = join(directory(state.id, base), `attempt-${String(entry.attempt).padStart(4, '0')}`, 'result.json');
+    try { entry.summary = JSON.parse(readFileSync(path, 'utf8')).summary.slice(0, 500); }
+    catch { /* 過去の結果が読めなくても試行番号は渡す。 */ }
+  }
   const changeExecute = state.stage === 'execute' && state.kind === 'change';
   const target = ['execute', 'review'].includes(state.stage) ? targetTask(state) : undefined;
   const readiness = state.stage === 'execute' && target
@@ -1074,6 +1104,7 @@ export function prompt(state, at = Date.now(), config, staleFiles) {
     acceptance: '全仕様の差分の要件の実装をコードで確認する。検証は実施済みか、tasks.mdの省略の行が示す所有者の回答（確認の質問を除く）に基づく省略・変更だけを認め、回答内容と照合する。未実装または根拠のない省略があればreviseとする。合格ならreport.verificationに未検証の項目と根拠の回答の番号を列挙する。要求全体と実装・検証結果を照合する。evidenceの記録で既存の無関係なファイルが変更されていないか確認する。不足があればreviseで記す。全て満たす場合のみok。',
   }[state.stage];
   const instructions = `Workflow Executorの${state.stage}工程。${instruction}\n` +
+    (history ? 'reviewHistoryの直近の指摘、previous、回答、現状の実装と検証を照合する。前の修正で解消できなかった原因、関連する未検証の条件、今回変える実装・検証方法をdecisionsに記し、承認済みの完了条件に対する残作業をタスクに反映する。根拠が足りない点は推測で断定しない。\n' : '') +
     'summary・question・decisions・tasks・report・readinessの文章は日本語で書く。コード・パス・コマンド・識別子・引用したログは原文のまま書く。\n' +
     '対象のAGENTS.mdを守る。既存の無関係な変更を保持する。入力のapprovalで承認済みの項目の範囲を除き、コミット、push、公開、外部への送信はしない。plan・review・acceptance工程ではファイルを編集しない。' +
     '\n' +
@@ -1108,6 +1139,7 @@ export function prompt(state, at = Date.now(), config, staleFiles) {
   const answers = state.answers.map(entry => entry.operationApproval
     ? { ...entry, answer: '承認枠の操作への回答。今回の許可は「所有者の許可」を参照。' } : entry);
   const context = { requirement: state.requirement, change: state.change, candidates: state.candidates, tasks: state.tasks, decisions: state.decisions, answers, previous: state.lastResult,
+      ...(history ? { reviewHistory: history } : {}),
       ...(state.answers.at(-1)?.inquiry ? { question: state.question, permission: state.permission } : {}),
       ...(sameScope(state.failureStreak, attemptScope(state)) ? { failures: state.failureStreak.entries } : {}),
       ...(state.approval?.status === 'approved' || state.stage === 'prereview' ? { approval: {

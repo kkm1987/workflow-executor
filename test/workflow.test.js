@@ -2068,6 +2068,7 @@ test('同じタスクの実装差し戻しは4回目で回答待ちになり、�
     assert.equal(state.taskStartAttempt, 1);
   }
   assert.equal(state.revisions, 0);
+  assert.match(state.question, /累計4回、再計画は0回/);
   for (const text of [revise.summary, '指示を加えて続行', '計画見直し', 'close']) assert.ok(state.question.includes(text));
   answer(state, '差し戻しの根拠は？', base, true);
   assert.equal(state.tasks[0].revisions, 4);
@@ -2080,6 +2081,36 @@ test('同じタスクの実装差し戻しは4回目で回答待ちになり、�
   advance(state, ok());
   advance(state, { ...revise, returnTo: 'execute' });
   assert.equal(state.tasks[0].revisions, 1);
+});
+
+test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し、レビュー合格で区切る', async t => {
+  const { state, base } = fixture(t);
+  const attempt = result => step(state, async () => result, base);
+  const back = { ...revise, returnTo: 'execute' };
+  assert.doesNotMatch(prompt(state), /reviewHistory/);
+  await attempt(ok([task]));
+  for (let i = 1; i <= 8; i++) {
+    await attempt(ok());
+    await attempt({ ...back, summary: `指摘${i}` });
+    if (i === 4) {
+      assert.match(state.question, /累計4回、再計画は0回/);
+      answer(state, '計画見直し', base);
+      await attempt({ ...ok(), outcome: 'replan' });
+      for (const stage of ['plan', 'prereview']) {
+        const text = prompt({ ...state, stage }, Date.now(), undefined, undefined, base);
+        assert.match(text, /未検証の条件/);
+        const history = JSON.parse(text.split('\n').at(-1)).reviewHistory;
+        assert.deepEqual(history.recent.map(m => m.summary), ['指摘1', '指摘2', '指摘3', '指摘4']);
+      }
+      await attempt(ok([{ ...task, title: '入力条件の再検証' }]));
+    }
+  }
+  assert.match(state.question, /累計8回、再計画は1回。直近の再計画後の差し戻しは4回/);
+  answer(state, '続行', base);
+  await attempt(ok());
+  await attempt(ok());
+  await attempt(revise);
+  assert.doesNotMatch(prompt(state), /reviewHistory/);
 });
 
 test('承認要求の後に別々の3タスクが実装差し戻しを受けても止まらない', t => {
