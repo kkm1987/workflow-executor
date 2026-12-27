@@ -13,8 +13,8 @@ Workflow Executor（以下、実行器）が案件をどう進めるかの現行
 
 - **plan**: 要求整理・粒度判定・設計判定を1つのコンテキストで順に行い、各判断の根拠を必須にする。
 - **prereview**（実行前レビュー）: change名がなければ実行器が候補を列挙し、選定する。現在のコード・既存仕様・他のchange・実行環境と照合して実行可否を判断し、`tasks.md`の項目を実行タスクにまとめる。編集対象は選定したchange内。Claudeの書き込み許可外の差分は`external_change`に記録して続行する。書き込みを許可した未選定候補の差分、Codex担当時の選定範囲外の差分、OpenSpec検証の不合格、別ストアでのOpenSpecの証拠不足は検証エラーとする。
-- **execute**: 対象タスクを実装する。Codex専用（[models-and-limits.md](models-and-limits.md)）。
-- **review**: 対象タスクの成果を独立して確認する。独立レビューを通ったタスクだけが完了扱いになる。
+- **execute**: 実装前に異常系と境界条件を洗い出し、正常な対照例とともに自己検証する。期待値・実測・未確認の範囲を報告し、独立レビューの合否は判定しない。Codex専用（[models-and-limits.md](models-and-limits.md)）。
+- **review**: 対象タスクの成果を独立して確認する。不具合があれば同じ原因や判定経路に関わる条件も調べ、確認した問題を原因別にまとめて報告する。独立レビューを通ったタスクだけが完了扱いになる。
 - **acceptance**（最終確認）: 全タスク完了後に常に行う。
 - plan・review・acceptanceは読み取り専用。
 - `completed`のchangeは`archive <ID>`で仕様差分を同期・アーカイブする。成功すると理由`archived`で自動的に`closed`になり、失敗すると`completed`を保つ。

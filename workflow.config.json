@@ -2,13 +2,13 @@
   "executeContinuation": true,
   "models": {
     "request": {
-      "plan": { "model": "gpt-6.3-astra", "effort": "medium" },
+      "plan": { "model": "gpt-6.3-astra", "effort": "high" },
       "execute": { "model": "gpt-6.2-sol", "effort": "medium" },
       "review": { "model": "gpt-6.3-astra", "effort": "medium" },
       "acceptance": { "model": "gpt-6.3-astra", "effort": "medium" }
     },
     "change": {
-      "prereview": { "model": "gpt-6.3-astra", "effort": "medium" },
+      "prereview": { "model": "gpt-6.3-astra", "effort": "high" },
       "execute": { "model": "gpt-6.2-sol", "effort": "medium" },
       "review": { "model": "gpt-6.3-astra", "effort": "medium" },
       "acceptance": { "model": "gpt-6.3-astra", "effort": "medium" }

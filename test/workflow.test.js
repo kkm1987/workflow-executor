@@ -2039,6 +2039,21 @@ test('実行工程の質問は回答の内容に応じて計画または同じ�
   }
 });
 
+test('実装の自己検証と独立レビューの一括調査を工程別に指示する', t => {
+  const { state } = fixture(t);
+  state.stage = 'review';
+  assert.match(prompt(state), /最初の1件で調査を終えず.*同じ原因や判定経路.*原因別にまとめて一度に報告/);
+  assert.doesNotMatch(prompt(state), /実装・修正の前に/);
+  state.stage = 'execute';
+  state.answers = [{ answer: '続行' }];
+  state.session = { ...attemptAssignment(state), stage: state.stage, sessionId: '再開' };
+  for (const input of [prompt(state), inputFor(state)]) {
+    assert.match(input, /実装・修正の前に.*異常系と境界条件.*正常な対照例.*期待値と実測/);
+    assert.match(input, /独立レビューの合否はreviewに委ねる/);
+    assert.doesNotMatch(input, /原因別にまとめて一度に報告/);
+  }
+});
+
 test('実行工程の新規入力と再開入力で質問の戻り先を選ぶよう指示する', t => {
   const { state } = fixture(t);
   state.stage = 'execute';
