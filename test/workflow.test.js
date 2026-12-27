@@ -2098,6 +2098,27 @@ test('同じタスクの実装差し戻しは4回目で回答待ちになり、�
   assert.equal(state.tasks[0].revisions, 1);
 });
 
+test('同じタスクの検証結果と差し戻し根拠を相互に渡し、欠損時や次タスクでは持ち越さない', async t => {
+  const { state, base } = fixture(t);
+  const attempt = result => step(state, async () => result, base);
+  const input = () => prompt(state, Date.now(), undefined, undefined, base);
+  const context = () => JSON.parse(input().split('\n').at(-1));
+  await attempt(ok([task, { ...task, title: '表示' }]));
+  assert.match(input(), /受け入れ条件ごとの期待値と実測、試験名やログの場所/);
+  await attempt({ ...ok(), report: { ...report, verification: '空文字を拒否、入力試験1', remaining: '空白のみは未確認' } });
+  assert.match(input(), /条件ごとの判定と根拠.*再現手順.*期待結果とその根拠.*合法な入力/);
+  assert.equal(context().previousReport.verification, '空文字を拒否、入力試験1');
+  assert.equal(context().previousReport.remaining, '空白のみは未確認');
+  await attempt({ ...revise, returnTo: 'execute', report: { ...report, decisions: ['空白だけでも保存された'] } });
+  assert.deepEqual(context().previousReport.decisions, ['空白だけでも保存された']);
+  await attempt(ok());
+  assert.equal(context().previousReport.attempt, 4);
+  writeFileSync(join(base, state.id, 'attempt-0004', 'result.json'), '{');
+  assert.equal(context().previousReport, undefined);
+  await attempt(ok());
+  assert.equal(context().previousReport, undefined);
+});
+
 test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し、レビュー合格で区切る', async t => {
   const { state, base } = fixture(t);
   const attempt = result => step(state, async () => result, base);
@@ -2113,7 +2134,8 @@ test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し�
       await attempt({ ...ok(), outcome: 'replan' });
       for (const stage of ['plan', 'prereview']) {
         const text = prompt({ ...state, stage }, Date.now(), undefined, undefined, base);
-        assert.match(text, /未検証の条件/);
+        assert.match(text, /前回の効果、設計を維持・変更する根拠、未検証の条件/);
+        assert.match(text, /検証条件と期待結果を実装・レビューで個別に照合/);
         const history = JSON.parse(text.split('\n').at(-1)).reviewHistory;
         assert.deepEqual(history.recent.map(m => m.summary), ['指摘1', '指摘2', '指摘3', '指摘4']);
       }
@@ -2121,6 +2143,10 @@ test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し�
     }
   }
   assert.match(state.question, /累計8回、再計画は1回。直近の再計画後の差し戻しは4回/);
+  const plan = prompt({ ...state, stage: 'plan' }, Date.now(), undefined, undefined, base);
+  const { recent, lastPlanAttempt } = JSON.parse(plan.split('\n').at(-1)).reviewHistory;
+  assert.deepEqual(recent.filter(m => m.attempt < lastPlanAttempt).map(m => m.summary), ['指摘1', '指摘2', '指摘3', '指摘4']);
+  assert.deepEqual(recent.filter(m => m.attempt > lastPlanAttempt).map(m => m.summary), ['指摘5', '指摘6', '指摘7', '指摘8']);
   answer(state, '続行', base);
   await attempt(ok());
   await attempt(ok());

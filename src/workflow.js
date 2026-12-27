@@ -243,13 +243,14 @@ function reviewHistory(state, current = 0) {
   const metrics = state.metrics ?? [];
   const start = metrics.findLastIndex(m => m.stage === 'review' && m.outcome === 'ok' && m.status === 'ready');
   const reviews = [];
-  let replans = 0, atPlan = 0, started = false;
+  let replans = 0, atPlan = 0, lastPlanAttempt, started = false;
   for (const m of metrics.slice(start + 1)) {
     if (m.stage === 'execute' || m.stage === 'review') started = true;
     if (m.stage === 'review' && m.outcome === 'revise') reviews.push(m);
     if (started && ['plan', 'prereview'].includes(m.stage) && m.outcome === 'ok') {
       replans++;
       atPlan = reviews.length;
+      lastPlanAttempt = m.attempt;
     }
   }
   const total = Math.max(reviews.length + current, state.tasks[targetTask(state)?.index]?.revisions ?? 0);
@@ -257,7 +258,9 @@ function reviewHistory(state, current = 0) {
   return {
     summary: `${start < 0 ? '案件開始' : '前のタスク完了'}以降のレビュー差し戻しは累計${total}回、再計画は${replans}回。` +
       (replans ? `直近の再計画後の差し戻しは${total - atPlan}回。` : ''),
-    recent: reviews.slice(-4).map(({ attempt }) => ({ attempt })),
+    lastPlanAttempt,
+    recent: reviews.slice(Math.max(0, atPlan - 4), atPlan)
+      .concat(reviews.slice(atPlan).slice(-4)).map(({ attempt }) => ({ attempt })),
   };
 }
 
@@ -1071,20 +1074,28 @@ export function prereviewEnvelopes(state) {
 export const prereviewChecks = '返すタスクの先頭と、所有者への新しい依頼なしに続けて実行できるタスクについて、使うスクリプトと記録が確かめる条件（検査・停止条件・入力の有無と版・パスやIDの導出・証拠の有効期限・費用の数え方・承認の範囲）を読み取り専用で照合する。readinessに対象タスクの正確なタイトル・条件・出典・判定・観測値をtask・check・source・result・evidenceとして書く。照合済みはok、不一致はng、照合不能はunverifiableとし、照合不能の理由はevidenceに書く。不一致は計画を直して照合し直すか、業務判断が必要ならquestion、環境の問題ならerrorで返す。' + '\n' +
   '保留中の項目は、次の対象タスクがその操作を必要とする場合だけ出し直す。それ以外は内容を変えずにapprovalIds.deferredからIDを選びretainedDeferredApprovalsに書く。継続や変更元に使ったIDは重ねて書かない。該当なしは[]。';
 export const executeChecks = '外部への変更・課金・commit・push・長時間の占有の前に、対象タスクの前提条件（入力のreadiness、スクリプトの検査と停止条件、入力の有無と版、承認の範囲）を読み取り専用で確かめる。不一致を見つけても残りの読み取り専用の確認を続け、すべての不一致の場所と観測値をsummaryに書いてからoutcome=replanまたはoutcome=approvalを返す。' + '\n' +
-  '実装・修正の前に受け入れ条件と既存の判定経路から異常系と境界条件を洗い出す。差し戻し時は同じ原因が及ぶ別の入力や状態遷移も調べる。正常な対照例と併せて判定が分かれる代表例を自己検証し、report.verificationに期待値と実測、report.remainingに未確認の範囲を書く。\n' +
+  '実装・修正の前に受け入れ条件と既存の判定経路から異常系と境界条件を洗い出す。差し戻し時は直近のレビュー報告（previousReport）を確認し、同じ原因が及ぶ別の入力や状態遷移も調べる。正常な対照例と併せて判定が分かれる代表例を自己検証し、report.verificationに受け入れ条件ごとの期待値と実測、試験名やログの場所、report.remainingに未確認の条件と理由を書く。\n' +
   'executeのokは実装と自己検証の完了を示す。追加の検証も自己検証として報告し、今回の独立レビューの合否はreviewに委ねる。\n' +
   '実行工程のquestionでは、回答で計画・タスク・受け入れ条件・承認計画・検証方法が変わるならreturnTo=prereview、同じタスクを続けられるならreturnTo=executeとする。';
+
+function attemptResult(state, attempt, base) {
+  const path = join(directory(state.id, base), `attempt-${String(attempt).padStart(4, '0')}`, 'result.json');
+  try { return JSON.parse(readFileSync(path, 'utf8')); }
+  catch { return null; }
+}
 
 export function prompt(state, at = Date.now(), config, staleFiles, base = dataRoot) {
   const planning = ['plan', 'prereview'].includes(state.stage);
   const history = planning ? reviewHistory(state) : undefined;
   for (const entry of history?.recent ?? []) {
-    const path = join(directory(state.id, base), `attempt-${String(entry.attempt).padStart(4, '0')}`, 'result.json');
-    try { entry.summary = JSON.parse(readFileSync(path, 'utf8')).summary.slice(0, 500); }
-    catch { /* 過去の結果が読めなくても試行番号は渡す。 */ }
+    const summary = attemptResult(state, entry.attempt, base)?.summary;
+    if (typeof summary === 'string') entry.summary = summary.slice(0, 500);
   }
   const changeExecute = state.stage === 'execute' && state.kind === 'change';
   const target = ['execute', 'review'].includes(state.stage) ? targetTask(state) : undefined;
+  const previous = target && state.metrics?.findLast(m => m.attempt > state.taskStartAttempt &&
+    (state.stage === 'review' ? m.stage === 'execute' && m.outcome === 'ok' : m.stage === 'review' && m.outcome === 'revise'));
+  const previousReport = previous && attemptResult(state, previous.attempt, base)?.report;
   const readiness = state.stage === 'execute' && target
     ? (state.readiness ?? []).filter(entry => entry.task === target.title && entry.result === 'unverifiable')
       .slice(0, 20).map(({ check, source }) => ({ check: check.slice(0, 300), source: source.slice(0, 300) }))
@@ -1106,7 +1117,9 @@ export function prompt(state, at = Date.now(), config, staleFiles, base = dataRo
     acceptance: '全仕様の差分の要件の実装をコードで確認する。検証は実施済みか、tasks.mdの省略の行が示す所有者の回答（確認の質問を除く）に基づく省略・変更だけを認め、回答内容と照合する。未実装または根拠のない省略があればreviseとする。合格ならreport.verificationに未検証の項目と根拠の回答の番号を列挙する。要求全体と実装・検証結果を照合する。evidenceの記録で既存の無関係なファイルが変更されていないか確認する。不足があればreviseで記す。全て満たす場合のみok。',
   }[state.stage];
   const instructions = `Workflow Executorの${state.stage}工程。${instruction}\n` +
-    (history ? 'reviewHistoryの直近の指摘、previous、回答、現状の実装と検証を照合する。前の修正で解消できなかった原因、関連する未検証の条件、今回変える実装・検証方法をdecisionsに記し、承認済みの完了条件に対する残作業をタスクに反映する。根拠が足りない点は推測で断定しない。\n' : '') +
+    (planning ? '各タスクのacceptanceに、検証条件と期待結果を実装・レビューで個別に照合できる形で記す。\n' : '') +
+    (history ? 'reviewHistoryの指摘を直近の再計画（lastPlanAttempt）があればその前後で比較し、前の計画（decisionsとtasks）、回答、現状の実装と検証に照らして解消を確認した点、再発、新たな問題を区別する。指摘が消えただけで解消とみなさない。既存設計の判定の重複や抜け、既存処理の再利用可否を調べ、前回の効果、設計を維持・変更する根拠、未検証の条件、今回変える実装・検証方法をdecisionsに記す。承認済みの完了条件に対する残作業をタスクに反映し、証拠不足は明記する。\n' : '') +
+    (state.stage === 'review' ? 'target.acceptanceの各条件を実装報告（previousReport）の検証結果・残件、実際の差分と証拠に照らし、report.verificationに条件ごとの判定と根拠を書く。報告が欠けていても証拠を直接確認する。差し戻しはreport.decisionsに違反した仕様・条件、再現手順または未実施の検証、期待結果とその根拠、実測、修正範囲を示す。別の合法な入力や履歴でも説明できる場合は、その可能性を排除できる根拠なしに不具合と断定しない。\n' : '') +
     'summary・question・decisions・tasks・report・readinessの文章は日本語で書く。コード・パス・コマンド・識別子・引用したログは原文のまま書く。\n' +
     '対象のAGENTS.mdを守る。既存の無関係な変更を保持する。入力のapprovalで承認済みの項目の範囲を除き、コミット、push、公開、外部への送信はしない。plan・review・acceptance工程ではファイルを編集しない。' +
     '\n' +
@@ -1142,6 +1155,7 @@ export function prompt(state, at = Date.now(), config, staleFiles, base = dataRo
     ? { ...entry, answer: '承認枠の操作への回答。今回の許可は「所有者の許可」を参照。' } : entry);
   const context = { requirement: state.requirement, change: state.change, candidates: state.candidates, tasks: state.tasks, decisions: state.decisions, answers, previous: state.lastResult,
       ...(history ? { reviewHistory: history } : {}),
+      ...(previousReport ? { previousReport: { ...previousReport, attempt: previous.attempt } } : {}),
       ...(state.answers.at(-1)?.inquiry ? { question: state.question, permission: state.permission } : {}),
       ...(sameScope(state.failureStreak, attemptScope(state)) ? { failures: state.failureStreak.entries } : {}),
       ...(state.approval?.status === 'approved' || state.stage === 'prereview' ? { approval: {
