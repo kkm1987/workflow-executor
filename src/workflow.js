@@ -244,7 +244,8 @@ function reviewHistory(state, current = 0) {
   const start = metrics.findLastIndex(m => m.stage === 'review' && m.outcome === 'ok' && m.status === 'ready');
   const reviews = [];
   let replans = 0, atPlan = 0, lastPlanAttempt, started = false;
-  for (const m of metrics.slice(start + 1)) {
+  const attempts = metrics.slice(start + 1);
+  for (const m of attempts) {
     if (m.stage === 'execute' || m.stage === 'review') started = true;
     if (m.stage === 'review' && m.outcome === 'revise') reviews.push(m);
     if (started && ['plan', 'prereview'].includes(m.stage) && m.outcome === 'ok') {
@@ -255,9 +256,14 @@ function reviewHistory(state, current = 0) {
   }
   const total = Math.max(reviews.length + current, state.tasks[targetTask(state)?.index]?.revisions ?? 0);
   if (!total) return;
+  const reassess = reviews.slice(0, atPlan).some(m => m.status === 'waiting') &&
+    (current > 0 || reviews.slice(atPlan).some(m => m.status === 'waiting'));
+  const minutes = Math.round(attempts.reduce((sum, m) => sum + (m.durationMs ?? 0), 0) / 60000);
   return {
     summary: `${start < 0 ? '案件開始' : '前のタスク完了'}以降のレビュー差し戻しは累計${total}回、再計画は${replans}回。` +
-      (replans ? `直近の再計画後の差し戻しは${total - atPlan}回。` : ''),
+      (replans ? `直近の再計画後の差し戻しは${total - atPlan}回。` : '') +
+      (reassess ? `再計画後に上限へ再到達。計測済みの工程時間は約${minutes}分。続行前に保証範囲の拡大、要求の必要性と費用対効果を再評価してください。` : ''),
+    reassess,
     lastPlanAttempt,
     recent: reviews.slice(Math.max(0, atPlan - 4), atPlan)
       .concat(reviews.slice(atPlan).slice(-4)).map(({ attempt }) => ({ attempt })),
@@ -278,6 +284,13 @@ export function advance(state, result, { reviews = {}, log = () => {}, base = da
     state.error = result.summary;
     state.question = '';
     return;
+  }
+  if (['review', 'acceptance'].includes(state.stage) && ['ok', 'revise'].includes(result.outcome)) {
+    for (const line of result.report.remaining.split(/\r?\n/).map(s => s.trim())) {
+      if (!/^【(別課題|改善候補|残存リスク)】\s*\S/.test(line)) continue;
+      state.followUps ??= [];
+      if (!state.followUps.some(item => item.text === line)) state.followUps.push({ attempt: state.attempts, text: line });
+    }
   }
   if (['question', 'permission'].includes(result.outcome)) {
     state.status = 'waiting';
@@ -457,6 +470,7 @@ export function summary(state, base = dataRoot, detail = false, fullScripts = fa
     work: state.work ?? null, activity: state.activity ?? null,
     activityLabel: state.activity ? (state.activity.kind === 'report' ? '報告' : 'ツール観測') : '報告未取得',
     history: attemptHistory(state, base),
+    ...(state.followUps?.length ? { followUps: state.followUps } : {}),
     externalEvidence: currentEvidence(state).map(({ content, ...entry }) => ({ ...entry,
       reference: join(directory(state.id, base), 'state.json') + `#externalEvidence/${entry.id}`,
       nextAction: entry.valid ? '利用時点の期限・対象・用途を確認' : '再測定・再登録が必要です' })),
@@ -548,6 +562,7 @@ export function brief(view) {
     : Array.isArray(value) ? value.map(truncate)
       : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, truncate(item)])) : value;
   result.latestReport = view.latestReport ? { attempt: view.latestReport.attempt, report: truncate(view.latestReport.report) } : null;
+  if (view.followUps) result.followUps = truncate(view.followUps);
   if (view.inquiry) result.inquiry = truncate(view.inquiry);
   result.externalEvidence = view.externalEvidence.map(({ name, valid, expiresAt }) => ({ name, valid, expiresAt }));
   return result;
@@ -575,9 +590,11 @@ export function runStop(state, base = dataRoot) {
   else if (status === 'limited') reference = 'references/limits.md';
   const keys = ['question', 'pairNote', 'inquiry', 'approval', 'approvalUsage', 'operationPermits', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'verification'];
   const materials = Object.fromEntries(keys.filter(key => Object.hasOwn(view, key)).map(key => [key, view[key]]));
+  if (view.followUps) materials.followUps = view.followUps;
   if (status === 'limited' && state.selection) materials.selection = state.selection;
   if (status === 'completed' || state.closed?.reason === 'archived') {
     materials.verificationReport = view.latestReport?.report.verification ?? null;
+    if (view.latestReport?.report.remaining) materials.remaining = view.latestReport.report.remaining;
   }
   return { id, status, stage, nextAction, reference, details: join(directory(id, base), 'state.json'), ...materials };
 }
@@ -1075,6 +1092,7 @@ export const prereviewChecks = '返すタスクの先頭と、所有者への新
   '保留中の項目は、次の対象タスクがその操作を必要とする場合だけ出し直す。それ以外は内容を変えずにapprovalIds.deferredからIDを選びretainedDeferredApprovalsに書く。継続や変更元に使ったIDは重ねて書かない。該当なしは[]。';
 export const executeChecks = '外部への変更・課金・commit・push・長時間の占有の前に、対象タスクの前提条件（入力のreadiness、スクリプトの検査と停止条件、入力の有無と版、承認の範囲）を読み取り専用で確かめる。不一致を見つけても残りの読み取り専用の確認を続け、すべての不一致の場所と観測値をsummaryに書いてからoutcome=replanまたはoutcome=approvalを返す。' + '\n' +
   '実装・修正の前に受け入れ条件と既存の判定経路から異常系と境界条件を洗い出す。差し戻し時は直近のレビュー報告（previousReport）を確認し、同じ原因が及ぶ別の入力や状態遷移も調べる。正常な対照例と併せて判定が分かれる代表例を自己検証し、report.verificationに受け入れ条件ごとの期待値と実測、試験名やログの場所、report.remainingに未確認の条件と理由を書く。\n' +
+  '検証機能の追加時は誤受理の実害と誤拒否、処理時間・計算量、実装・保守と将来の仕様変更への影響を比較する。保証の追加は実装せず提案に分ける。\n' +
   'executeのokは実装と自己検証の完了を示す。追加の検証も自己検証として報告し、今回の独立レビューの合否はreviewに委ねる。\n' +
   '実行工程のquestionでは、回答で計画・タスク・受け入れ条件・承認計画・検証方法が変わるならreturnTo=prereview、同じタスクを続けられるならreturnTo=executeとする。';
 
@@ -1086,6 +1104,8 @@ function attemptResult(state, attempt, base) {
 
 export function prompt(state, at = Date.now(), config, staleFiles, base = dataRoot) {
   const planning = ['plan', 'prereview'].includes(state.stage);
+  const firstPlan = state.metrics?.find(m => ['plan', 'prereview'].includes(m.stage) && m.outcome === 'ok');
+  const initial = firstPlan && attemptResult(state, firstPlan.attempt, base)?.decisions;
   const history = planning ? reviewHistory(state) : undefined;
   for (const entry of history?.recent ?? []) {
     const summary = attemptResult(state, entry.attempt, base)?.summary;
@@ -1117,9 +1137,14 @@ export function prompt(state, at = Date.now(), config, staleFiles, base = dataRo
     acceptance: '全仕様の差分の要件の実装をコードで確認する。検証は実施済みか、tasks.mdの省略の行が示す所有者の回答（確認の質問を除く）に基づく省略・変更だけを認め、回答内容と照合する。未実装または根拠のない省略があればreviseとする。合格ならreport.verificationに未検証の項目と根拠の回答の番号を列挙する。要求全体と実装・検証結果を照合する。evidenceの記録で既存の無関係なファイルが変更されていないか確認する。不足があればreviseで記す。全て満たす場合のみok。',
   }[state.stage];
   const instructions = `Workflow Executorの${state.stage}工程。${instruction}\n` +
-    (planning ? '各タスクのacceptanceに、検証条件と期待結果を実装・レビューで個別に照合できる形で記す。\n' : '') +
+    '保証範囲は要求・仕様と所有者の明示的な回答に従う。initialScopeは初回計画との比較用で、計画や指摘自体は変更の承認にならない。追加・縮小には根拠の回答番号を示し、合否に関わる曖昧さはquestionで確認する。\n' +
+    (planning ? `decisions.${state.stage === 'plan' ? 'requirements' : 'applicability'}に製品の目的、保証対象・対象外、維持する既存保証、完了条件、残存リスクを明記する。各タスクのacceptanceに、検証条件と期待結果を実装・レビューで個別に照合できる形で記す。検証事例を保証する性質と区別し、再計画で保証を自動追加しない。\n` : '') +
+    (history?.reassess ? '再計画後の上限再到達。初回からの保証範囲の差分と承認根拠、利用者への実害、要求の必要性、現設計の実現性、累積時間に見合う価値を評価する。継続、仕様の簡素化、次期対応を比較し、保証変更が必要なら変更前後と影響を示して所有者に質問する。\n' : '') +
     (history ? 'reviewHistoryの指摘を直近の再計画（lastPlanAttempt）があればその前後で比較し、前の計画（decisionsとtasks）、回答、現状の実装と検証に照らして解消を確認した点、再発、新たな問題を区別する。指摘が消えただけで解消とみなさない。既存設計の判定の重複や抜け、既存処理の再利用可否を調べ、前回の効果、設計を維持・変更する根拠、未検証の条件、今回変える実装・検証方法をdecisionsに記す。承認済みの完了条件に対する残作業をタスクに反映し、証拠不足は明記する。\n' : '') +
     (state.stage === 'review' ? 'target.acceptanceの各条件を実装報告（previousReport）の検証結果・残件、実際の差分と証拠に照らし、report.verificationに条件ごとの判定と根拠を書く。報告が欠けていても証拠を直接確認する。差し戻しはreport.decisionsに違反した仕様・条件、再現手順または未実施の検証、期待結果とその根拠、実測、修正範囲を示す。別の合法な入力や履歴でも説明できる場合は、その可能性を排除できる根拠なしに不具合と断定しない。\n' : '') +
+    (['review', 'acceptance'].includes(state.stage) ?
+      'report.decisionsで指摘を分類する。仕様違反・回帰・重大品質問題（通常利用不能、破損、情報漏れ等）と必須検証の未達は修正必須。検証強化による誤拒否や性能・保守への影響も確認する。保証範囲外の追加要求・改善候補や新しい試験の発見だけで差し戻さない。確定条件と必須の正常・異常・境界・回帰検証を満たし重大な未解決問題がなく、制約とリスクを記録したらokとする。\n' +
+      '範囲外の提案と許容済みリスクはrevise時もreport.remainingに1件1行で【別課題】【改善候補】【残存リスク】のいずれかを行頭に付け、内容・影響・理由を書く。followUpsは過去の記録であり必須条件に加えない。最終確認では対応済みのものを区別して残件を報告する。\n' : '') +
     'summary・question・decisions・tasks・report・readinessの文章は日本語で書く。コード・パス・コマンド・識別子・引用したログは原文のまま書く。\n' +
     '対象のAGENTS.mdを守る。既存の無関係な変更を保持する。入力のapprovalで承認済みの項目の範囲を除き、コミット、push、公開、外部への送信はしない。plan・review・acceptance工程ではファイルを編集しない。' +
     '\n' +
@@ -1154,6 +1179,8 @@ export function prompt(state, at = Date.now(), config, staleFiles, base = dataRo
   const answers = state.answers.map(entry => entry.operationApproval
     ? { ...entry, answer: '承認枠の操作への回答。今回の許可は「所有者の許可」を参照。' } : entry);
   const context = { requirement: state.requirement, change: state.change, candidates: state.candidates, tasks: state.tasks, decisions: state.decisions, answers, previous: state.lastResult,
+      ...(firstPlan ? { initialScope: { attempt: firstPlan.attempt, basis: initial?.requirements ?? initial?.applicability ?? null } } : {}),
+      ...(state.followUps?.length ? { followUps: state.followUps } : {}),
       ...(history ? { reviewHistory: history } : {}),
       ...(previousReport ? { previousReport: { ...previousReport, attempt: previous.attempt } } : {}),
       ...(state.answers.at(-1)?.inquiry ? { question: state.question, permission: state.permission } : {}),

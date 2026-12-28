@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { root, create, close, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, pairPrompt, summarizeEvidence, summary, brief, list, dashboard } from '../src/workflow.js';
+import { root, create, close, load, save, answer, approve, retry, registerEvidence, grant, advance, resolveInquiry, validateResult, lock, prompt, pairPrompt, summarizeEvidence, summary, brief, list, dashboard, runStop } from '../src/workflow.js';
 import { step as nativeStep, run as nativeRun, codexArgs, codexThread, runCodex, inputFor, claudeArgs } from '../src/executor.js';
 import { fakeCodex } from './fixtures/codex.js';
 import { largeStageEvidence } from './fixtures/stage-evidence.js';
@@ -2119,6 +2119,37 @@ test('同じタスクの検証結果と差し戻し根拠を相互に渡し、�
   assert.equal(context().previousReport, undefined);
 });
 
+test('保証範囲の比較に初回計画を使い、別課題と残存リスクを再計画後も完了報告に残す', async t => {
+  const { state, base } = fixture(t);
+  const attempt = result => step(state, async () => result, base);
+  const input = () => prompt(state, Date.now(), undefined, undefined, base);
+  const context = () => JSON.parse(input().split('\n').at(-1));
+  assert.match(input(), /decisions.requirementsに製品の目的、保証対象・対象外/);
+  assert.match(prompt({ ...state, stage: 'prereview' }), /decisions.applicabilityに製品の目的/);
+  await attempt(ok([task]));
+  assert.match(input(), /誤受理の実害と誤拒否、処理時間・計算量/);
+  await attempt(ok());
+  const extra = '【別課題】履歴の照合';
+  const idea = '【改善候補】表示の改善';
+  const risk = '【残存リスク】一部の改変を区別できない';
+  await attempt({ ...revise, report: { ...report, remaining: '必須修正\r\n' + extra } });
+  assert.deepEqual(context().followUps, [{ attempt: 3, text: extra }]);
+  await attempt({ ...ok([task]), decisions: { ...decisions, requirements: '再計画' } });
+  assert.deepEqual(context().initialScope, { attempt: 1, basis: decisions.requirements });
+  assert.equal(context().decisions.requirements, '再計画');
+  await attempt(ok());
+  assert.match(input(), /仕様違反・回帰・重大品質問題/);
+  await attempt({ ...ok(), report: { ...report, remaining: extra + '\n' + idea } });
+  assert.equal(state.stage, 'acceptance');
+  assert.match(input(), /新しい試験の発見だけで差し戻さない/);
+  assert.deepEqual(context().followUps.map(item => item.text), [extra, idea]);
+  await attempt({ ...ok(), report: { ...report, remaining: risk } });
+  const stop = runStop(load(state.id, base), base);
+  assert.equal(stop.status, 'completed');
+  assert.equal(stop.remaining, risk);
+  assert.deepEqual(stop.followUps, [{ attempt: 3, text: extra }, { attempt: 6, text: idea }, { attempt: 7, text: risk }]);
+});
+
 test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し、レビュー合格で区切る', async t => {
   const { state, base } = fixture(t);
   const attempt = result => step(state, async () => result, base);
@@ -2130,6 +2161,7 @@ test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し�
     await attempt({ ...back, summary: `指摘${i}` });
     if (i === 4) {
       assert.match(state.question, /累計4回、再計画は0回/);
+      assert.doesNotMatch(state.question, /上限へ再到達/);
       answer(state, '計画見直し', base);
       await attempt({ ...ok(), outcome: 'replan' });
       for (const stage of ['plan', 'prereview']) {
@@ -2143,7 +2175,9 @@ test('回答と再計画を挟んだ累計と直近の指摘を計画に渡し�
     }
   }
   assert.match(state.question, /累計8回、再計画は1回。直近の再計画後の差し戻しは4回/);
+  assert.match(state.question, /上限へ再到達.*工程時間.*費用対効果/);
   const plan = prompt({ ...state, stage: 'plan' }, Date.now(), undefined, undefined, base);
+  assert.match(plan, /初回からの保証範囲の差分.*仕様の簡素化、次期対応/);
   const { recent, lastPlanAttempt } = JSON.parse(plan.split('\n').at(-1)).reviewHistory;
   assert.deepEqual(recent.filter(m => m.attempt < lastPlanAttempt).map(m => m.summary), ['指摘1', '指摘2', '指摘3', '指摘4']);
   assert.deepEqual(recent.filter(m => m.attempt > lastPlanAttempt).map(m => m.summary), ['指摘5', '指摘6', '指摘7', '指摘8']);
