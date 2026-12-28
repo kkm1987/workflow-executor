@@ -1875,6 +1875,33 @@ test('全工程の入力で文章は日本語とし、コードや引用した�
   }
 });
 
+test('証拠の共通パスだけを省略し、ログ名、別ストア、旧形式を試行別に復元できる', t => {
+  const { state, base } = fixture(t);
+  const dir = join(base, state.id);
+  state.evidence = ['codex.jsonl', 'claude.jsonl', 'claude.json', 'old.log', 'codex.jsonl'].map((name, i) => {
+    const attempt = i + 1;
+    const path = join(dir, 'attempt-000' + attempt);
+    return { attempt, before: join(path, 'before.json'), after: join(path, 'after.json'), log: join(path, name),
+      openspec: { root: 'other', before: join(path, 'openspec-before.json'),
+        after: join(path, i === 4 ? 'old.json' : 'openspec-after.json') } };
+  });
+  const original = structuredClone(state.evidence);
+  const input = prompt(state, Date.now(), undefined, undefined, base);
+  const { evidenceRoot, evidence } = JSON.parse(input.split('\n').at(-1));
+  assert.equal(evidenceRoot, dir);
+  assert.match(input, /最低4桁.*openspec-before.json/);
+  assert.deepEqual(evidence.slice(3), original.slice(3));
+  assert.deepEqual(evidence.slice(0, 3).map(e => e.log), ['codex.jsonl', 'claude.jsonl', 'claude.json']);
+  const restored = evidence.map(e => {
+    if (e.before) return e;
+    const path = join(evidenceRoot, 'attempt-' + String(e.attempt).padStart(4, '0'));
+    return { ...e, before: join(path, 'before.json'), after: join(path, 'after.json'), log: join(path, e.log),
+      openspec: { ...e.openspec, before: join(path, 'openspec-before.json'), after: join(path, 'openspec-after.json') } };
+  });
+  assert.deepEqual(restored, original);
+  assert.deepEqual(state.evidence, original);
+});
+
 test('20試行の大量の証拠があっても全工程の入力は要求と回答の本文を除いて2万字以下になる', t => {
   const { state } = fixture(t);
   Object.assign(state, {
@@ -2126,8 +2153,14 @@ test('保証範囲の比較に初回計画を使い、別課題と残存リス�
   const context = () => JSON.parse(input().split('\n').at(-1));
   assert.match(input(), /decisions.requirementsに製品の目的、保証対象・対象外/);
   assert.match(prompt({ ...state, stage: 'prereview' }), /decisions.applicabilityに製品の目的/);
+  for (const stage of ['plan', 'prereview']) {
+    const text = prompt({ ...state, stage });
+    assert.match(text, /追加・縮小.*一度だけ所有者に確認.*再確認しない/);
+    assert.match(text, /対象の操作・項目・形式と境界を列挙.*必須ケース.*1コマンド/);
+  }
   await attempt(ok([task]));
   assert.match(input(), /誤受理の実害と誤拒否、処理時間・計算量/);
+  assert.match(input(), /正常な対照例は製品の処理から生成/);
   await attempt(ok());
   const extra = '【別課題】履歴の照合';
   const idea = '【改善候補】表示の改善';
@@ -2139,9 +2172,16 @@ test('保証範囲の比較に初回計画を使い、別課題と残存リス�
   assert.equal(context().decisions.requirements, '再計画');
   await attempt(ok());
   assert.match(input(), /仕様違反・回帰・重大品質問題/);
+  for (const stage of ['review', 'acceptance']) {
+    const text = prompt({ ...state, stage });
+    assert.match(text, /境界の内外を判断できなければquestion/);
+    assert.match(text, /正常データの拒否.*範囲を問わず修正必須.*境界内の違反は新しい事例でも修正必須.*境界外.*【別課題】/);
+    assert.match(text, /既出事項.*再掲せず.*修正待ち・検証待ちはタグを付けない/);
+  }
   await attempt({ ...ok(), report: { ...report, remaining: extra + '\n' + idea } });
   assert.equal(state.stage, 'acceptance');
   assert.match(input(), /新しい試験の発見だけで差し戻さない/);
+  assert.match(input(), /保留事項をsummaryに必ず明記/);
   assert.deepEqual(context().followUps.map(item => item.text), [extra, idea]);
   await attempt({ ...ok(), report: { ...report, remaining: risk } });
   const stop = runStop(load(state.id, base), base);
