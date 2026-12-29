@@ -19,7 +19,7 @@ const help = `Workflow Executor (Node.js 22+ / Codex CLI)
   clean [--cache]                停止中の案件の一時ファイルを削除
   step <ID>                     次の1工程を実行
   run <ID> [--no-wait-limits] [--no-continue-changes]  回答待ち・失敗・完了まで工程を進める（既定で利用枠の回復を待ち、次のchangeへ続行）
-  answer <ID> <回答ファイル> [--inquiry]  回答を保存（--inquiryは確認の質問）
+  answer <ID> <回答ファイル> [--inquiry | --replan]  回答を保存（確認の質問または合意後の計画見直し）
   approve <ID> [--items <ID,...> [--defer-rest]] [条件ファイル]    承認待ちの項目を承認し、指定時は残りを保留
   grant <ID> [--network] [--path <ディレクトリ>]... [--command <コマンド>]...  権限要求を許可して再開
   grant <ID> --operations       要求された操作を再照合して許可
@@ -45,7 +45,7 @@ try {
     if ((counts[command] && args.length !== counts[command]) ||
       (command === 'run' && (!args[0] || args[0].startsWith('--') || new Set(runFlags).size !== runFlags.length ||
         runFlags.some(flag => !['--no-wait-limits', '--no-continue-changes'].includes(flag)))) ||
-      (command === 'answer' && !(args.length === 2 || (args.length === 3 && args[2] === '--inquiry'))) ||
+      (command === 'answer' && !(args.length === 2 || (args.length === 3 && ['--inquiry', '--replan'].includes(args[2])))) ||
       (command === 'status' && !(args.length <= 1 || (args.length === 2 && args[0] !== '--all' && !args[0].startsWith('--') && args[1] === '--detail'))) ||
       (command === 'model' && ![3, 4].includes(args.length)) ||
       (command === 'fallback' && (![3, 4].includes(args.length) || (args[2] === '--disable' && args.length !== 3))) ||
@@ -127,7 +127,7 @@ try {
         });
         state = runResult.state;
       }
-      else if (command === 'answer') answer(state, readFileSync(resolve(args[1]), 'utf8'), dataRoot, args[2] === '--inquiry');
+      else if (command === 'answer') answer(state, readFileSync(resolve(args[1]), 'utf8'), dataRoot, args[2] === '--inquiry', { replan: args[2] === '--replan' });
       else if (command === 'approve') {
         const warnings = await approve(state, conditionFile ? readFileSync(resolve(conditionFile), 'utf8') : '',
           dataRoot, undefined, approvalIds, deferRest);

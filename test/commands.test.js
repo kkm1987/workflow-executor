@@ -56,6 +56,26 @@ test('CLIのrunは停止ごとの参照先と判断材料を全文で返す', t 
   }
 });
 
+test('CLIで対話後に再計画を選択でき、確認の質問との併用は拒否する', t => {
+  const dir = mkdtempSync(join(root, 'agent-docs', 'answer-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(join(root, 'src'), join(dir, 'src'), { recursive: true });
+  cpSync(join(root, 'package.json'), join(dir, 'package.json'));
+  cpSync(join(root, 'test/fixtures/workflow.config.json'), join(dir, 'workflow.config.json'));
+  const base = join(dir, 'data');
+  const state = create(dir, '対話', base);
+  Object.assign(state, { status: 'waiting', stage: 'acceptance', question: '試作を採用するか' });
+  save(state, base);
+  writeFileSync(join(dir, 'answer.md'), '比較対象を追加する');
+  const args = ['src/cli.js', 'answer', state.id, 'answer.md', '--replan'];
+  assert.notEqual(spawnSync(process.execPath, [...args, '--inquiry'], { cwd: dir }).status, 0);
+  assert.equal(load(state.id, base).status, 'waiting');
+  execFileSync(process.execPath, args, { cwd: dir });
+  const saved = load(state.id, base);
+  assert.equal(saved.stage, 'plan');
+  assert.equal(saved.answers.at(-1).answer, '比較対象を追加する');
+});
+
 test('WindowsだけでCodexアプリの起動環境2変数を除去する', () => {
   const original = { CODEX_WINDOWS_REGISTERED_CORE: '1', CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY: 'family', PATH: 'keep', OTHER: 'value' };
   for (const platform of ['win32', 'linux', 'darwin']) {

@@ -34,6 +34,28 @@ function fixture(t) {
 }
 const task = { title: '入力検証', acceptance: '空の入力は保存されない' };
 
+test('対話中は質問全文と対象を示し、合意後の再計画では完了済みタスクを保持する', t => {
+  for (const [stage, kind, next] of [['review', 'request', 'plan'], ['acceptance', 'change', 'prereview'], ['execute', 'request', 'plan']]) {
+    const { state, base } = fixture(t);
+    const done = { ...task, status: 'completed' };
+    Object.assign(state, { stage, kind, status: 'waiting', question: '保証範囲'.repeat(300),
+      tasks: [done, { ...task, status: 'pending' }], followUps: [{ attempt: 1, text: '別課題' }] });
+    const stop = runStop(state, base);
+    assert.equal(stop.question, state.question);
+    assert.equal(stop.task, stage === 'acceptance' ? undefined : task.title);
+    assert.equal(stop.followUpCount, 1);
+    assert.equal(stop.followUps, undefined);
+    assert.throws(() => answer(state, '理由は？', base, true, { replan: true }), /--replan/);
+    state.permission = { command: 'test' };
+    assert.throws(() => answer(state, '変更', base, false, { replan: true }), /--replan/);
+    delete state.permission;
+    answer(state, '保証範囲を変更', base, false, { replan: true });
+    assert.equal(state.stage, next);
+    assert.equal(state.answers.at(-1).replan, true);
+    assert.equal(state.tasks[0].status, 'completed');
+  }
+});
+
 test('実装の継続は既定で有効で、真偽値を指定できる', t => {
   const { base } = fixture(t);
   const path = join(base, 'workflow.config.json');

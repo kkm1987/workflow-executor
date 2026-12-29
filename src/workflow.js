@@ -562,7 +562,7 @@ export function brief(view) {
     : Array.isArray(value) ? value.map(truncate)
       : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, truncate(item)])) : value;
   result.latestReport = view.latestReport ? { attempt: view.latestReport.attempt, report: truncate(view.latestReport.report) } : null;
-  if (view.followUps) result.followUps = truncate(view.followUps);
+  if (view.followUps) result.followUpCount = view.followUps.length;
   if (view.inquiry) result.inquiry = truncate(view.inquiry);
   result.externalEvidence = view.externalEvidence.map(({ name, valid, expiresAt }) => ({ name, valid, expiresAt }));
   return result;
@@ -590,7 +590,11 @@ export function runStop(state, base = dataRoot) {
   else if (status === 'limited') reference = 'references/limits.md';
   const keys = ['question', 'pairNote', 'inquiry', 'approval', 'approvalUsage', 'operationPermits', 'gitPolicy', 'gitAuditWarnings', 'deferredApprovals', 'permission', 'error', 'failureStreak', 'rateLimits', 'result', 'verification'];
   const materials = Object.fromEntries(keys.filter(key => Object.hasOwn(view, key)).map(key => [key, view[key]]));
-  if (view.followUps) materials.followUps = view.followUps;
+  if (status === 'waiting') {
+    const target = ['execute', 'review'].includes(stage) && targetTask(state);
+    if (target) materials.task = target.title;
+    if (view.followUps) materials.followUpCount = view.followUps.length;
+  } else if (view.followUps) materials.followUps = view.followUps;
   if (status === 'limited' && state.selection) materials.selection = state.selection;
   if (status === 'completed' || state.closed?.reason === 'archived') {
     materials.verificationReport = view.latestReport?.report.verification ?? null;
@@ -722,12 +726,21 @@ export function close(state, reason = '', base = dataRoot) {
   removeTemporary(state, base);
 }
 
-export function answer(state, text, base = dataRoot, inquiry = false, operationApproval = false) {
+export function answer(state, text, base = dataRoot, inquiry = false, { operationApproval = false, replan = false } = {}) {
   if (state.status !== 'waiting') throw new Error('回答待ちではありません');
   if (!text.trim()) throw new Error('回答が空です');
   if (inquiry && state.approval?.status === 'pending') throw new Error('承認待ちには確認の質問を送れません');
+  if (replan) {
+    if (inquiry || operationApproval || state.permission || state.approval?.status === 'pending' ||
+        !['execute', 'review', 'acceptance'].includes(state.stage) ||
+        (state.questionKind && !['partial-limit', 'rework-limit', 'replan-limit', 'pair-escalation'].includes(state.questionKind))) {
+      throw new Error('--replanは実装・独立レビュー・最終確認の仕様判断または手戻り上限への回答に使います');
+    }
+    state.answerStage = state.kind === 'change' ? 'prereview' : 'plan';
+  }
   state.answers.push({ stage: state.stage, question: state.question, answer: text,
     ...(inquiry ? { inquiry: true } : {}), ...(operationApproval ? { operationApproval: true } : {}),
+    ...(replan ? { replan: true } : {}),
     ...(state.approval?.status === 'pending' ? { approval: true } : {}) });
   if (state.approval?.status === 'pending') {
     const { approval } = state;
@@ -1171,8 +1184,9 @@ export function prompt(state, at = Date.now(), config, staleFiles, base = dataRo
     (state.stage === 'prereview' ? '承認項目のscriptsには実行するスクリプトの対象リポジトリからの相対パスを書く。枠のfilesは空配列とし、従来項目のfilesは照合用のファイル一覧とする。effectはread（読み取りのみ）・write（ローカルの書き込み）・external（外部への変更）から選ぶ。costCheckには実行時に費用上限を確かめる手段を書く。grants.networkには必要なネットワーク許可の有無、grants.pathsには追加で許可が必要なディレクトリの絶対パスを最小限で書く。該当しない欄は空配列・空文字列・falseを使う。\n' : '') +
     (state.kind === 'change' ? '対象changeのproposal・仕様の差分・design・全tasksを読む。executeは完了した対象タスクのtasks.mdのチェックを更新する。reviewもtargetの実装だけを独立確認し、tasks.mdのチェック状態で対象を決めない。acceptanceはタスク群1件でも必ず全仕様の差分・全タスクと実装・検証結果を照合し、工程間の不整合と無関係な変更を確認する。\n' : '') +
     (['prereview', 'execute'].includes(state.stage) ? '承認項目のconditionsはその項目に適用し、approval.conditionsはすべての項目に適用する。\n' : '') +
-    'クライアントの判断が必要なら推測で進めずoutcome=questionとしてquestionに質問を書く。\n' +
-    'questionは、他の資料を読まなくてもそれだけで判断できる文にする。判断が必要な理由、選択肢とそれぞれの影響（作業量・リスク・後戻りの可否）、推奨があれば推奨と理由を含める。permissionでは必要な理由と許可しない場合の影響を書く。\n' +
+    (planning ? '合意した目的・範囲・成功基準から別担当が実装と合否判定を行える計画にする。未決事項は判断者・時期・根拠を示し、実測が必要なら合意済みの試作・比較までを計画し、結果の採用を先取りしない。再計画では完了済みタスクへの影響を評価し、合格を維持できる根拠を示すか、必要な修正・再検証だけを未完了タスクに追加する。\n' : '') +
+    '製品の目的・利用体験・保証・合否に関わる未決事項が次の作業を左右し、既存の合意や委任で決められない場合は、その判断に依存する変更の前にoutcome=questionで止める。委任済みの技術判断は自分で行う。\n' +
+    'questionは他の資料を読まなくてもそれだけで判断できるよう、対象と現在の合意、判明した事実・実測と出典、今判断が必要な理由、選択肢とそれぞれの影響（作業量・リスク・後戻りの可否）、推奨があれば推奨と理由、再計画の要否を簡潔に示す。permissionでは必要な理由と許可しない場合の影響を書く。\n' +
     'answersの最後がinquiryなら回答ではなく確認の質問である。作業を進めず、判断の理由をquestionに書いてoutcome=questionで返す。\n' +
     '対象のコードを変えずに解消できる実行器・ツール・環境の問題と明確に判断できる場合だけoutcome=error、question=""とし、summaryに具体的なエラーを書く。明確に判断できない失敗はerrorにしない。環境エラーをクライアントへの仕様質問にしない。\n' +
     'outcome=errorのcauseは、同じ操作をやり直せば解消し得る一時的な問題ならtransient、所有者またはホスト管理者の対応が必要ならenvironmentとする。区分の判断がつかなければenvironmentとする。outcome=error以外ではcause=""とする。\n' +

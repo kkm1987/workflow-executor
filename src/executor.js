@@ -945,7 +945,7 @@ export async function settleOperationRequest(state, base = dataRoot, { owner = f
   }
   const permits = issueOperationPermits(state, matches, reviewer, owner);
   log('operations_granted', { owner, operations: operationApprovalView(matches) });
-  answer(state, '所有者の許可\n' + permits.map(permitText).join('\n') + '\n同じ文字列で実行し、昇格の判断に従ってください。', base, false, true);
+  answer(state, '所有者の許可\n' + permits.map(permitText).join('\n') + '\n同じ文字列で実行し、昇格の判断に従ってください。', base, false, { operationApproval: true });
   return true;
 }
 

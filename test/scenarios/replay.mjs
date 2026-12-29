@@ -120,7 +120,7 @@ async function client(unit, state, workflow, base, work) {
   if (type === 'answered') {
     if (typeof detail?.answer !== 'string' || !detail.answer.trim()) missing('回答の本文が記録されていない', attempt);
     if (detail.stage) compare('回答時の工程', detail.stage, state.stage, attempt);
-    workflow.answer(state, detail.answer, base, detail.inquiry, detail.operationApproval);
+    workflow.answer(state, detail.answer, base, detail.inquiry, detail);
   } else if (type === 'approved') {
     compare('回答待ちの種類', 'approval', waitKind(state), attempt);
     if (!Array.isArray(detail?.items)) missing('承認の対象が記録されていない', attempt);
